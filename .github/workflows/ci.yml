@@ -23,6 +23,20 @@ jobs:
         run: node --check desktop/plugin.js
       - name: Pinned bridge release exists
         if: runner.os == 'Linux'
+        shell: bash
         run: |
           url=$(python -c "import importlib.util as u; s=u.spec_from_file_location('b','bridge_process.py'); m=u.module_from_spec(s); s.loader.exec_module(m); print(m.bridge_url())")
           curl -fsSIL "$url" > /dev/null && echo "ok: $url"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install pinned bridge and start its Copilot runtime (no login needed)
+        shell: bash
+        env:
+          HERMES_HOME: ${{ runner.temp }}/hermes
+        run: |
+          dir=$(python -c "import importlib.util as u; s=u.spec_from_file_location('b','bridge_process.py'); m=u.module_from_spec(s); s.loader.exec_module(m); print(m.runtime_dir())")
+          cd "$dir"
+          node --input-type=module -e 'import { CopilotClient, RuntimeConnection } from "@microsoft/copilot-sdk";
+          const client = new CopilotClient({ mode: "coding-agent", github: { useLoggedInUser: false }, runtime: RuntimeConnection.forSpawnedStdio() });
+          try { await client.start(); await client.ping(); console.log("runtime ok"); } finally { await client.stop(); }'

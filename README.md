@@ -8,7 +8,7 @@ is nothing to clone, build or run by hand.
 
 ## Requirements
 
-- Node.js 20.19+ (tested on 24)
+- Node.js 20.19+ on the 20.x line, or Node.js 22.12+ (Node.js 21 is not supported; tested on 24 and 26)
 - GitHub Copilot access, signed in via the Copilot CLI on this machine
 
 ## Install
@@ -43,14 +43,17 @@ model:
 
 ## How it works
 
-- **Download and install.** This plugin version pins bridge release **v1.7.0**
+- **Download and install.** This plugin version pins bridge release **v2.0.0**
   (`BRIDGE_VERSION` in `bridge_process.py`). As soon as Hermes loads the plugin (right after
   `plugins install --enable`, the running gateway reloads it), the plugin downloads that release
   from GitHub, runs `npm ci` and keeps it in a per-user directory:
-  `%LOCALAPPDATA%\hermes-plugin-github-copilot\bridge\v1.7.0` on Windows,
-  `~/.cache/hermes-plugin-github-copilot/bridge/v1.7.0` elsewhere. It is shared by every Hermes
+  `%LOCALAPPDATA%\hermes-plugin-github-copilot\bridge\v2.0.0` on Windows,
+  `~/.cache/hermes-plugin-github-copilot/bridge/v2.0.0` elsewhere. It is shared by every Hermes
   profile and process; when a plugin update pins a newer bridge, the old version is removed once
   nothing runs from it. If that first install hasn't finished (or failed), the first message does it.
+  Bridge v2 uses the [Microsoft Copilot SDK](https://github.com/microsoft/copilot-sdk)
+  (`@microsoft/copilot-sdk`), whose npm package ships the native runtime for Windows, macOS and
+  Linux (x64 and arm64); the launcher also still recognizes older `@github/copilot-sdk` builds.
 - **Start on demand.** When you use the provider, the plugin starts the bridge on `127.0.0.1:8788`
   and points Hermes at it. One bridge serves every Hermes process on that port and exits by
   itself after `COPILOT_BRIDGE_IDLE_MINUTES` without requests. The bridge requires the plugin's
@@ -162,7 +165,7 @@ v1.7.0 is running and a request is made.
 
 - **`Unknown provider 'copilot-bridge'`**: the plugin isn't installed and enabled in the profile you launched. Plugins don't carry across profiles; check with `hermes -p <profile> plugins list`.
 - **GitHub Copilot (bridge) missing from the model picker** (desktop Settings, chat composer, `/model`): the pickers list only providers with a credential, and the desktop ones only credentials you added explicitly. The plugin adds its own key to the profile's credential pool as such an entry (`manual:copilot-bridge-plugin` in `hermes auth list`), since installing and enabling it is that explicit choice. Plugins before 1.0.2 didn't, so update the plugin (`hermes -p <profile> plugins update copilot-bridge`) and then run `hermes gateway restart`: the running gateway keeps the provider it loaded first, and closing the desktop app doesn't stop it. If you remove that credential with `hermes auth remove`, the plugin leaves it removed.
-- **The bridge doesn't start**: check `copilot-bridge.log` in your Hermes home (`$HERMES_HOME/logs/`), which holds the download and `npm ci` output, and confirm `node --version` reports 20.19 or newer. The first start needs access to `github.com` (download) and the npm registry.
+- **The bridge doesn't start**: check `copilot-bridge.log` in your Hermes home (`$HERMES_HOME/logs/`), which holds the download and `npm ci` output, and confirm `node --version` reports 20.19+ (20.x) or 22.12+. The first start needs access to `github.com` (download) and the npm registry.
 - **`port 8788 is used by another server`**: something else listens on the port; set `COPILOT_BRIDGE_PORT` to a free port.
 - **Bridge answers 500 with `Not authenticated`**: sign in with the Copilot CLI (`copilot` then `/login`) in a normal terminal, then try again.
 - **Coming from the `copilot-proxy` plugin** (`paq85/copilot-openai-proxy`): this plugin replaces it under new names: provider `copilot-bridge` (was `copilot-proxy`) and `COPILOT_BRIDGE_*` settings (were `COPILOT_PROXY_*`), with no aliases. Install this plugin, change `model.provider: copilot-proxy` to `copilot-bridge` in your config, and remove the old plugin (the uninstall skill below removes its leftovers too).

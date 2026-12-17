@@ -1,6 +1,6 @@
 """Tests for the Hermes plugin: bridge download/install/start (real Node + Copilot) and provider registration (stubbed Hermes).
 
-Tests that start the bridge need Node.js 20.19+, network access to GitHub and a signed-in Copilot CLI.
+Tests that start the bridge need Node.js 20.19+ (20.x) or 22.12+, network access to GitHub and a signed-in Copilot CLI.
 Set COPILOT_BRIDGE_SOURCE=<bridge checkout> to install from a local bridge instead of the pinned release.
 """
 
@@ -63,7 +63,7 @@ class Bridge(Isolated):
             self.assertEqual(url, "http://127.0.0.1:18781/v1")
             runtime = bp.runtime_dir()
             self.assertEqual(runtime.name, f"v{bp.BRIDGE_VERSION}")
-            self.assertTrue((runtime / "node_modules" / "@github" / "copilot-sdk").is_dir())
+            self.assertTrue((runtime / "node_modules" / "@microsoft" / "copilot-sdk").is_dir())
             self.assertEqual(bp.ensure_running(), url, "second call reuses the running bridge")
             models = bp.list_models()
             self.assertIn("auto", models)
@@ -117,6 +117,15 @@ class Bridge(Isolated):
 
 
 class Process(Isolated):
+    def test_recognizes_microsoft_sdk_install(self):
+        bp = load("bp_microsoft_sdk")
+        (self.tmp / "server.mjs").touch()
+        sdk = self.tmp / "node_modules" / "@microsoft" / "copilot-sdk"
+        sdk.mkdir(parents=True)
+        self.assertFalse(bp._has_deps(self.tmp))
+        (sdk / "package.json").write_text("{}", encoding="utf-8")
+        self.assertTrue(bp._has_deps(self.tmp))
+
     def test_port_used_by_a_server_rejecting_our_key_is_reported(self):
         class Reject(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -151,9 +160,9 @@ class Process(Isolated):
         bp = load("bp_prune")
         base = self.tmp / "runtime"
         target = base / f"v{bp.BRIDGE_VERSION}"
-        (target / "node_modules" / "@github" / "copilot-sdk").mkdir(parents=True)
+        (target / "node_modules" / "@microsoft" / "copilot-sdk").mkdir(parents=True)
         (target / "server.mjs").write_text("")
-        (target / "node_modules" / "@github" / "copilot-sdk" / "package.json").write_text("{}")
+        (target / "node_modules" / "@microsoft" / "copilot-sdk" / "package.json").write_text("{}")
         (base / "v0.0.1").mkdir()
         (base / "v0.0.1" / "server.mjs").write_text("")
         stale = base / ".staging-old-v0.0.0-1"

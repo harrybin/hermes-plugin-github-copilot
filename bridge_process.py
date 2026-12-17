@@ -27,7 +27,7 @@ import urllib.request
 from pathlib import Path
 
 BRIDGE_REPO = "paq85/github-copilot-openai-bridge"
-BRIDGE_VERSION = "1.7.0"  # a release tag of BRIDGE_REPO; changing it also bumps plugin.yaml (not vice versa)
+BRIDGE_VERSION = "2.0.0"  # a release tag of BRIDGE_REPO; changing it also bumps plugin.yaml (not vice versa)
 BRIDGE_FILES = ("server.mjs", "package.json", "package-lock.json")
 DEFAULT_PORT = 8788  # not the bridge's own 8787, so a bridge started by hand is never mistaken for ours
 USAGE_FILENAME = "copilot-bridge-usage.jsonl"
@@ -213,7 +213,10 @@ def _hidden(detach: bool = False) -> dict:
 
 
 def _has_deps(d: Path) -> bool:
-    return (d / "server.mjs").is_file() and (d / "node_modules" / "@github" / "copilot-sdk" / "package.json").is_file()
+    return (d / "server.mjs").is_file() and any(
+        (d / "node_modules" / scope / "copilot-sdk" / "package.json").is_file()
+        for scope in ("@microsoft", "@github")
+    )
 
 
 def _runtime_base() -> Path:
@@ -290,7 +293,7 @@ def runtime_dir() -> Path:
             return target
         npm = _which("npm")
         if not npm:
-            raise RuntimeError("npm not found; install Node.js 20.19+ (https://nodejs.org) to use the GitHub Copilot plugin")
+            raise RuntimeError("npm not found; install Node.js 20.19+ (20.x) or 22.12+ (https://nodejs.org) to use the GitHub Copilot plugin")
         base.mkdir(parents=True, exist_ok=True)
         _remove_stale_staging(base)
         # Install into a private staging directory, then rename it into place: concurrent Hermes
@@ -392,7 +395,7 @@ def ensure_running(wait: float = 40.0) -> str:
         if _probe() != "ok" and (_proc is None or _proc.poll() is not None):
             node = _which("node")
             if not node:
-                raise RuntimeError("Node.js not found; install Node.js 20.19+ to use the GitHub Copilot plugin")
+                raise RuntimeError("Node.js not found; install Node.js 20.19+ (20.x) or 22.12+ to use the GitHub Copilot plugin")
             cwd = runtime_dir()
             env = _child_env(PORT=str(port()), NO_COLOR="1", IDLE_EXIT_MS=_idle_exit_ms(), BRIDGE_API_KEY=api_key())
             _log_handle = open(log_path(), "ab")

@@ -72,7 +72,7 @@ The project follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MIN
     means a `manual:` source, hence `manual:copilot-bridge-plugin`; `remove_credential_source()`
     makes `hermes auth remove` stick, which Hermes doesn't do for `manual:` entries. Never set the
     key via `os.environ` instead: that leaks the provider into every profile of the Hermes process;
-  - prerequisites stay limited to Node.js 20.19+ and a signed-in Copilot CLI.
+  - prerequisites stay limited to Node.js 20.19+ (20.x) or 22.12+ and a signed-in Copilot CLI.
 - The bridge binds `127.0.0.1` only; never pass anything that would widen that.
 - The plugin-started bridge always gets `BRIDGE_API_KEY`, and a port only counts as ours when
   that key gets a 200 (`_probe()`); a server that rejects it is reported, never used.
