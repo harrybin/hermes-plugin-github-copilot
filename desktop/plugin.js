@@ -1,6 +1,6 @@
 import {
   Badge, Button, EmptyState, host, PALETTE_AREA, ROUTES_AREA, ScrollArea, SegmentedControl,
-  SIDEBAR_NAV_AREA, Skeleton, STATUSBAR_AREAS, Tip, useQuery
+  SIDEBAR_NAV_AREA, Skeleton, STATUSBAR_AREAS, Tip, useQuery, useValue
 } from '@hermes/plugin-sdk'
 import { useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
@@ -38,6 +38,14 @@ const emptySummary = {
 }
 
 function StatusChip({ ctx }) {
+  const sessionId = useValue(host.state.focusedStoredSessionId)
+  const owner = useValue(host.state.focusedSessionOwner)
+  const latestModelQuery = useQuery({
+    queryKey: [...QUERY_ROOT, 'latest-model', owner?.connectionId, owner?.profile, sessionId],
+    queryFn: () => ctx.rest(`/latest-model?session_id=${encodeURIComponent(sessionId)}`),
+    enabled: Boolean(sessionId && owner),
+    refetchInterval: 5000
+  })
   const summaryQuery = useQuery({
     queryKey: [...QUERY_ROOT, 'summary', 'today'],
     queryFn: () => ctx.rest('/summary?range=today'),
@@ -52,14 +60,22 @@ function StatusChip({ ctx }) {
   const status = statusQuery.data
   const totals = summary.totals ?? emptySummary.totals
   const label = status?.running === false ? 'bridge off' : `Copilot ${usd(totals.usd)}`
-  const tooltip = `${number(totals.requests)} requests · ${Number(totals.ai_units || 0).toFixed(4)} AIU · bridge ${status?.running ? 'running' : 'offline'}`
+  const last = sessionId && owner ? latestModelQuery.data : null
+  const lastLabel = last?.actual_model ? `Last used: ${last.actual_model}` : ''
+  const usageLabel = `${number(totals.requests)} requests · ${Number(totals.ai_units || 0).toFixed(4)} AIU · bridge ${status?.running ? 'running' : 'offline'}`
+  const tooltip = lastLabel
+    ? `${lastLabel} in this chat${last.model && last.model !== last.actual_model ? ` via ${last.model}` : ''} · ${time(last.ts)} · ${usageLabel}`
+    : usageLabel
   return jsx(Tip, {
     label: tooltip,
-    children: jsx('button', {
+    children: jsxs('button', {
       type: 'button',
-      className: 'inline-flex h-full items-center px-2 text-[0.6875rem] text-(--ui-accent) hover:text-(--ui-text-primary)',
+      className: 'inline-flex h-full min-w-0 items-center gap-1 px-2 text-[0.6875rem] text-(--ui-accent) hover:text-(--ui-text-primary)',
       onClick: () => host.navigate(PAGE),
-      children: label
+      children: [
+        jsx('span', { className: 'shrink-0', children: label }),
+        lastLabel ? jsx('span', { className: 'max-w-48 truncate', children: `· ${lastLabel}` }) : null
+      ]
     })
   })
 }

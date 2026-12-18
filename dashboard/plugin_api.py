@@ -85,6 +85,42 @@ def _usage_events() -> list[dict]:
     return events
 
 
+def _session_lineage(session_id: str) -> tuple[str, ...]:
+    """Every stored id of this conversation (root first), so a compression-rotated id still matches.
+
+    Desktop may hold the lineage root while the agent sends the rotated tip as ``session_key``.
+    Outside Hermes, or when the store cannot be read, only the exact id is used.
+    """
+    try:
+        from hermes_cli.config import get_hermes_home
+        from persistence_assembly import open_persistence_reader
+
+        with open_persistence_reader(get_hermes_home(), patience_s=1.0) as store:
+            lineage = tuple(str(segment) for segment in store.lineage.lineage(session_id))
+    except Exception:
+        lineage = ()
+    return lineage if session_id in lineage else (session_id,)
+
+
+@router.get("/latest-model")
+def latest_model(session_id: str) -> dict | None:
+    """Last reported backend for this Hermes conversation, not the bridge's last request."""
+    session_keys = {f"hermes:{segment}" for segment in _session_lineage(session_id)}
+    latest = None
+    latest_time = None
+    for event in _usage_events():
+        if event.get("type") != "request" or event.get("session_key") not in session_keys:
+            continue
+        actual = event.get("actual_model")
+        if not isinstance(actual, str) or not actual.strip():
+            continue
+        timestamp = _event_time(event)
+        if timestamp is not None and (latest_time is None or timestamp >= latest_time):
+            latest = {"model": event.get("model"), "actual_model": actual, "ts": event["ts"]}
+            latest_time = timestamp
+    return latest
+
+
 def _number(value, default=0.0) -> float:
     try:
         number = float(value)

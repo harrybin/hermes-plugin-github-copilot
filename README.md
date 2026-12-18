@@ -157,6 +157,12 @@ bridge ports to avoid reusing one root's bridge from another root.
 
 The usage logs never store prompts, responses or tool contents. The dashboard shows costs,
 token/cache usage, latency, errors, session continuity and active bridge sessions.
+The Copilot cost chip also shows **Last used** for the focused chat (including its earlier
+segments after context compression): the latest
+backend model reported by Copilot for that chat, not a prediction of which model
+Fusion or Auto will pick next. Hover to see the route used for that request and
+when it completed. The label refreshes within about five seconds while the chip
+is visible and is omitted when there's no matching usage record.
 Open **Copilot** from the Hermes Desktop sidebar or the command palette. If the desktop half is
 not enabled yet, enable **Copilot Bridge** in **Capabilities > Plugins**. Data starts after bridge
 v1.7.0 is running and a request is made.

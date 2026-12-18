@@ -449,6 +449,53 @@ class UsageDashboard(unittest.TestCase):
             os.environ["COPILOT_BRIDGE_USAGE_FILE"] = str(self.usage_file)
             self.assertEqual(self.api.build_summary("all")["totals"]["requests"], 4)
 
+    def test_latest_model_is_scoped_to_chat_and_updates_when_fusion_reroutes(self):
+        import json
+
+        def request(session, ts, actual, **extra):
+            return dict(type="request", session_key=f"hermes:{session}", ts=f"2026-12-18T{ts}Z",
+                        model="fusion-high", actual_model=actual, **extra)
+
+        old = request("chat-a", "11:00:00", "claude-haiku-5.5")
+        other = request("chat-b", "11:10:00", "claude-opus-5.5")
+        self.usage_file.write_text("\n".join(map(json.dumps, [old, other])) + "\n", encoding="utf-8")
+        self.assertEqual(self.api.latest_model("chat-a")["actual_model"], "claude-haiku-5.5")
+        self.assertEqual(self.api.latest_model("chat-b")["actual_model"], "claude-opus-5.5")
+        self.assertIsNone(self.api.latest_model("missing"))
+
+        new = request("chat-a", "11:05:00", "gpt-6.2-sol")
+        with self.usage_file.open("a", encoding="utf-8") as stream:
+            for row in (new, old, request("chat-a", "11:06:00", None),
+                        {**request("chat-a", "11:07:00", "ignored"), "type": "error"}):
+                stream.write(json.dumps(row) + "\n")
+        self.assertEqual(self.api.latest_model("chat-a"), {
+            "model": "fusion-high", "actual_model": "gpt-6.2-sol", "ts": new["ts"],
+        })
+
+    def test_latest_model_follows_compression_lineage_of_focused_chat(self):
+        import json
+
+        def request(session, ts, actual):
+            return dict(type="request", session_key=f"hermes:{session}", ts=f"2026-12-18T{ts}Z",
+                        model="fusion-high", actual_model=actual)
+
+        rows = [request("root", "10:00:00", "claude-haiku-5.5"), request("tip", "10:30:00", "gpt-6.2-sol"),
+                request("unrelated", "11:00:00", "claude-opus-5.5")]
+        self.usage_file.write_text("\n".join(map(json.dumps, rows)) + "\n", encoding="utf-8")
+        lineages = {"root": ("root", "tip"), "tip": ("root", "tip")}
+        original = self.api._session_lineage
+        self.api._session_lineage = lambda session_id: lineages.get(session_id, (session_id,))
+        try:
+            # Desktop may hold the lineage root or the rotated tip; both name one conversation.
+            self.assertEqual(self.api.latest_model("root")["actual_model"], "gpt-6.2-sol")
+            self.assertEqual(self.api.latest_model("tip")["actual_model"], "gpt-6.2-sol")
+            self.assertEqual(self.api.latest_model("unrelated")["actual_model"], "claude-opus-5.5")
+        finally:
+            self.api._session_lineage = original
+
+    def test_session_lineage_falls_back_to_exact_id_outside_hermes(self):
+        self.assertEqual(self.api._session_lineage("chat-x"), ("chat-x",))
+
     def test_dashboard_manifest_and_desktop_entry_exist(self):
             import json
 
