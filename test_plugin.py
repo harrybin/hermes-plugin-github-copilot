@@ -538,6 +538,7 @@ class Registration(Isolated):
                 sys.modules.pop(m, None)
         (p,) = registered
         self.assertEqual(p.name, "copilot-bridge")
+        self.assertTrue(p.strict_client, "provider startup failures must not fall through")
         self.assertFalse(getattr(p, "aliases", ()), "no legacy copilot-proxy alias")
         self.assertEqual(p.build_extra_body(session_id="abc", model="x"), {"session_key": "hermes:abc"})
         self.assertEqual(p.build_extra_body(), {})

@@ -26,11 +26,18 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
-          import hashlib, importlib.util, urllib.request
+          import hashlib, importlib.util, time, urllib.request
           spec = importlib.util.spec_from_file_location('b', 'bridge_process.py')
           module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
           for name, expected in module.BRIDGE_FILE_SHA256.items():
-              data = urllib.request.urlopen(module.bridge_url(name), timeout=60).read()
+              for attempt in range(5):
+                  try:
+                      data = urllib.request.urlopen(module.bridge_url(name), timeout=60).read()
+                      break
+                  except Exception:
+                      if attempt == 4:
+                          raise
+                      time.sleep(2 ** attempt)
               actual = hashlib.sha256(data).hexdigest()
               assert actual == expected, (name, expected, actual)
               print(f'ok: {name} {actual}')
