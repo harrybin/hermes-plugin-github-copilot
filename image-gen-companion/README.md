@@ -5,12 +5,12 @@ This companion routes the built-in `image_generate` tool to the GitHub Copilot b
 ## Requirements
 
 - Hermes with the native `ImageGenProvider` plugin API and Pillow.
-- The **same profile** needs an image-capable `copilot-bridge` model plugin with the `ensure_image_bridge` hook and a pin to a bridge that serves `POST /v1/images/generations`. The installed model plugin 3.0.0 lacks the hook. The draft model plugin 3.1.0 adds it but still pins bridge 3.0.1, which lacks the endpoint. Neither is a deployable pairing for image generation; an unpublished bridge checkout is not a release.
+- The **same profile** needs `copilot-bridge` model plugin 3.1.0 or later, which provides the `ensure_image_bridge` hook and pins bridge 3.1.0 with `POST /v1/images/generations`. Model plugin 3.0.0 lacks the hook.
 - The bridge API must use `127.0.0.1` or `::1` with a base path of `/v1`. Use the profile's own Hermes process, not a process routing a turn into a different profile. Bootstrap and image requests both go directly to the registered URL without using environment proxies or following redirects. Use only a trusted local listener: the probe sends the profile bearer key to that endpoint, and its authenticated version response is a compatibility check, not proof of process ownership or the listener's executable bytes.
 
 ## Install and select
 
-For this uncommitted local copy, place only `plugin.yaml` and `__init__.py` in the intended profile's `plugins/copilot-bridge-image/` directory. Then run these commands against **that same profile**:
+Place only `plugin.yaml` and `__init__.py` in the intended profile's `plugins/copilot-bridge-image/` directory. Then run these commands against **that same profile**:
 
 ```sh
 hermes plugins enable copilot-bridge-image
@@ -18,7 +18,7 @@ hermes config set image_gen.provider copilot-bridge-image
 hermes config set image_gen.model copilot-native
 ```
 
-For a named profile use `hermes -p <profile> …`. After publishing this directory as a Git repository, Hermes' normal one-command install and enable is `hermes plugins install <repo> --enable`; image-provider selection remains separate so installing this companion does not override an existing provider. `copilot-native` is a Hermes label, not a model sent to Copilot. Ensure `image_gen` is enabled on the target Hermes surface and start a fresh session in a process that has loaded the plugin. A running gateway may need to be restarted later, during a planned rollout.
+For a named profile use `hermes -p <profile> …`. Once published as its own Git repository, Hermes' normal one-command install and enable is `hermes plugins install <repo> --enable`; image-provider selection remains separate so installing this companion does not override an existing provider. `copilot-native` is a Hermes label, not a model sent to Copilot. Ensure `image_gen` is enabled on the target Hermes surface and start a fresh session in a process that has loaded the plugin. A running gateway may need to be restarted later, during a planned rollout.
 
 The bridge chooses the image dimensions; put composition guidance in the prompt. Editing, reference images, and upscaling are not supported. The response must contain exactly one image in `data`, a decodable PNG. A response with zero or multiple entries is rejected without saving an image. Limits are 32 MiB for the JSON response, 20 MiB for the decoded PNG file and 16 million pixels. Each generation sends one POST and may spend Copilot credits. The plugin does not retry or fall back to another provider. If you see HTTP 404, check the deployed bridge version before sending another prompt.
 
