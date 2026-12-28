@@ -87,6 +87,17 @@ What the bridge offers (model catalog, context sizes, Fusion, reasoning, vision,
 continuation, cost reporting) is documented in the
 [bridge README](https://github.com/harrybin/github-copilot-openai-bridge#readme).
 
+## Image companion compatibility
+
+Model plugin **3.1.0** adds the image companion’s `ensure_image_bridge(endpoint, api_key=…)`
+hook. It checks the registered loopback endpoint with an authenticated `/v1/sessions`
+request, without following redirects or using environment proxies. On managed installs
+it starts the bridge on that same registered port if needed; it never starts a
+self-managed bridge. Normal chat clients still use the existing startup path.
+
+This hook does not add an image API to the pinned bridge release. The image companion
+also requires a bridge that serves `POST /v1/images/generations`.
+
 ## Choosing a model: auto or a specific model, not a Fusion tier
 
 Fusion tiers (`fusion`, `fusion-high`, `fusion-max`) route **each request** to a different
