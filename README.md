@@ -46,10 +46,10 @@ model:
 
 - **Install only on first provider use.** Enabling/importing the plugin performs no download and
   starts no process. The first request for `copilot-bridge` fetches exactly the reviewed commit
-  `742ba5515c49e7295d312f69b8840f120b86c52a` of bridge **v3.0.1** from the `harrybin` fork,
+  `36d38088666723a3889650faadb4ba43903ec41f` of bridge **v3.1.0** from the `harrybin` fork,
   verifies each of `server.mjs`, `package.json` and `package-lock.json` against hard-coded SHA-256
   hashes, then runs `npm ci --ignore-scripts --omit=dev`. It keeps the installed tree in a per-user
-  cache (`v3.0.1-742ba5515c49`). Old runtime directories are retained rather than recursively
+  cache (`v3.1.0-36d380886667`). Old runtime directories are retained rather than recursively
   guessed and deleted.
 - **Start on demand.** When you use the provider, the plugin starts the bridge on a profile-stable
   loopback port (or `COPILOT_BRIDGE_PORT`) and points Hermes at it. One bridge serves every process
@@ -86,6 +86,24 @@ model:
 What the bridge offers (model catalog, context sizes, Fusion, reasoning, vision, session
 continuation, cost reporting) is documented in the
 [bridge README](https://github.com/harrybin/github-copilot-openai-bridge#readme).
+
+## Copilot image generation
+
+Native Copilot image generation is supported by the [image companion](image-gen-companion/README.md)
+together with an image-capable bridge. It generates a PNG from a text prompt, uses Copilot quota,
+and requires an eligible signed-in account. The companion must be enabled and selected separately.
+
+The managed bridge pinned by this plugin (v3.1.0) provides the image endpoint. Installing the
+plugin alone does not enable image generation.
+
+Model plugin **3.1.0** adds the image companion’s `ensure_image_bridge(endpoint, api_key=…)`
+hook. It checks the registered loopback endpoint with an authenticated `/v1/sessions`
+request, without following redirects or using environment proxies. On managed installs
+it starts the bridge on that same registered port if needed; it never starts a
+self-managed bridge. Normal chat clients still use the existing startup path.
+
+This hook does not add an image API to the pinned bridge release. The image companion
+also requires a bridge that serves `POST /v1/images/generations`.
 
 ## Choosing a model: auto or a specific model, not a Fusion tier
 

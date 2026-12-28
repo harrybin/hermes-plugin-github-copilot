@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import socket
+import socketserver
 import sys
 import tempfile
 import threading
@@ -118,6 +119,80 @@ class Bridge(Isolated):
 
 
 class Process(Isolated):
+    def test_bound_bootstrap_probes_only_the_supplied_endpoint_without_proxy(self):
+        bp = load("bp_bound_bootstrap")
+        key = "fixture-only-key-not-for-production"
+        calls = []
+
+        class BridgeHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                calls.append((self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"bridge_version": bp.BRIDGE_VERSION}).encode())
+
+            def log_message(self, *_):
+                pass
+
+        # BaseHTTPRequestHandler serves HTTP without HTTPServer's reverse lookup at bind time.
+        with mock.patch.object(socket, "gethostbyaddr", side_effect=AssertionError("unexpected reverse lookup")), \
+                socketserver.TCPServer(("127.0.0.1", 0), BridgeHandler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_address[1]}/v1"
+                with mock.patch.dict(os.environ, {
+                    "COPILOT_BRIDGE_BASE_URL": "https://unused.invalid/v1",
+                    "COPILOT_BRIDGE_API_KEY": "unused-fixture-credential-never-sent",
+                    "http_proxy": "http://unused.invalid:1",
+                    "no_proxy": "",
+                }), mock.patch.object(bp, "base_url", side_effect=AssertionError("ambient URL read")), \
+                        mock.patch.object(bp, "api_key", side_effect=AssertionError("ambient key read")):
+                    self.assertEqual(bp.ensure_image_bridge(url, api_key=key), url)
+                self.assertEqual(calls, [("/v1/sessions", f"Bearer {key}")])
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_bound_bootstrap_starts_managed_bridge_on_supplied_port(self):
+        bp = load("bp_bound_start")
+        key = "fixture-only-key-not-for-production"
+        # Exercise the actual child-process startup and authenticated retry, with no npm or Copilot.
+        fixture = '''\
+import http.server, json, os, socketserver
+from unittest import mock
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        authorized = self.headers.get("Authorization") == "Bearer " + os.environ["BRIDGE_API_KEY"]
+        self.send_response(200 if authorized and self.path == "/v1/sessions" else 401)
+        self.end_headers()
+        self.wfile.write(json.dumps({"bridge_version": VERSION}).encode())
+
+# A numeric loopback fixture must not consult the host's reverse resolver.
+with mock.patch("socket.gethostbyaddr", side_effect=AssertionError("unexpected reverse lookup")):
+    socketserver.TCPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
+'''
+        (self.tmp / "server.mjs").write_text(f"VERSION = {bp.BRIDGE_VERSION!r}\n" + fixture, encoding="utf-8")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            bind_port = sock.getsockname()[1]
+        endpoint = f"http://127.0.0.1:{bind_port}/v1"
+        with mock.patch.object(bp, "_which", return_value=sys.executable), \
+                mock.patch.object(bp, "runtime_dir", return_value=self.tmp), \
+                mock.patch.dict(os.environ, {"COPILOT_BRIDGE_BASE_URL": "https://unused.invalid/v1",
+                                             "COPILOT_BRIDGE_PORT": "1",
+                                             "COPILOT_BRIDGE_API_KEY": "unused-fixture-credential-never-sent"}):
+            try:
+                self.assertEqual(bp.ensure_image_bridge(endpoint, api_key=key, managed_port=bind_port, wait=8),
+                                 endpoint)
+                self.assertIsNotNone(bp._proc)
+                self.assertIsNone(bp._proc.poll())
+            finally:
+                bp.stop()
+                if bp._log_handle is not None:
+                    bp._log_handle.close()
+
     def test_recognizes_microsoft_sdk_install(self):
         os.environ["COPILOT_BRIDGE_SOURCE"] = str(self.tmp)
         bp = load("bp_microsoft_sdk")
@@ -139,16 +214,18 @@ class Process(Isolated):
             def log_message(self, *a):
                 pass
 
-        srv = http.server.HTTPServer(("127.0.0.1", 0), Reject)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        os.environ["COPILOT_BRIDGE_PORT"] = str(srv.server_address[1])
-        try:
-            bp = load("bp_foreign")
-            self.assertEqual(bp._probe(), "foreign")
-            with self.assertRaisesRegex(RuntimeError, "COPILOT_BRIDGE_PORT"):
-                bp.ensure_running(wait=2)
-        finally:
-            srv.shutdown()
+        with socketserver.TCPServer(("127.0.0.1", 0), Reject) as srv:
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            os.environ["COPILOT_BRIDGE_PORT"] = str(srv.server_address[1])
+            try:
+                bp = load("bp_foreign")
+                self.assertEqual(bp._probe(), "foreign")
+                with self.assertRaisesRegex(RuntimeError, "COPILOT_BRIDGE_PORT"):
+                    bp.ensure_running(wait=2)
+            finally:
+                srv.shutdown()
+                thread.join()
 
     def test_unmanaged_url_is_never_spawned(self):
         os.environ["COPILOT_BRIDGE_BASE_URL"] = "http://127.0.0.1:1/v1"
@@ -181,17 +258,18 @@ class Process(Isolated):
         if version is None:
             version = load("bp_fake_version").BRIDGE_VERSION
         body = json.dumps({"bridge_version": version}).encode()
-        code = ("import http.server,sys\n"
+        code = ("import http.server,socketserver,sys\n"
                 "class H(http.server.BaseHTTPRequestHandler):\n"
                 f"    def do_GET(self):\n        self.send_response(200); self.end_headers(); self.wfile.write({body!r})\n"
                 "    def log_message(self,*a): pass\n"
-                "http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),H).serve_forever()\n")
+                "socketserver.TCPServer(('127.0.0.1',int(sys.argv[1])),H).serve_forever()\n")
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             free = s.getsockname()[1]
         os.environ["COPILOT_BRIDGE_PORT"] = str(free)
         proc = subprocess.Popen([sys.executable, "-c", code, str(free)])
-        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        self.addCleanup(proc.wait, timeout=5)  # unittest runs cleanups in reverse order
+        self.addCleanup(proc.kill)
         bp = load("bp_restart")
         expected_state = "ok" if version == bp.BRIDGE_VERSION else "foreign"
         for _ in range(50):
@@ -518,6 +596,27 @@ class UsageDashboard(unittest.TestCase):
 
 
 class Registration(Isolated):
+    def test_image_hook_keeps_registered_managed_port(self):
+        registered = []
+        providers = types.ModuleType("providers")
+        providers.register_provider = registered.append
+        base = types.ModuleType("providers.base")
+        base.ProviderProfile = type("ProviderProfile", (), {"__init__": lambda self, **kw: self.__dict__.update(kw)})
+        os.environ["COPILOT_BRIDGE_PORT"] = "20012"
+        with mock.patch.dict(sys.modules, {"providers": providers, "providers.base": base}):
+            plugin = load("copilot_bridge_image_hook", "__init__.py")
+        (profile,) = registered
+        endpoint = "http://127.0.0.1:20012/v1"
+        self.assertEqual(profile.base_url, endpoint)
+        with mock.patch.dict(os.environ, {"COPILOT_BRIDGE_PORT": "20013",
+                                         "COPILOT_BRIDGE_BASE_URL": "https://unused.invalid/v1"}), \
+                mock.patch.object(plugin._bp, "ensure_image_bridge") as start:
+            profile.ensure_image_bridge(endpoint, api_key="fixture-key")
+            start.assert_called_once_with(endpoint, api_key="fixture-key", managed_port=20012)
+            with self.assertRaises(ValueError):
+                profile.ensure_image_bridge("http://127.0.0.1:20013/v1", api_key="fixture-key")
+            self.assertEqual(start.call_count, 1)
+
     def test_registers_provider_profile(self):
         registered = []
         providers = types.ModuleType("providers")
