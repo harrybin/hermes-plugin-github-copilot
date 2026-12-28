@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import socket
+import socketserver
 import sys
 import tempfile
 import threading
@@ -133,11 +134,13 @@ class Process(Isolated):
             def log_message(self, *_):
                 pass
 
-        with http.server.HTTPServer(("127.0.0.1", 0), BridgeHandler) as server:
+        # BaseHTTPRequestHandler serves HTTP without HTTPServer's reverse lookup at bind time.
+        with mock.patch.object(socket, "gethostbyaddr", side_effect=AssertionError("unexpected reverse lookup")), \
+                socketserver.TCPServer(("127.0.0.1", 0), BridgeHandler) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                url = f"http://127.0.0.1:{server.server_port}/v1"
+                url = f"http://127.0.0.1:{server.server_address[1]}/v1"
                 with mock.patch.dict(os.environ, {
                     "COPILOT_BRIDGE_BASE_URL": "https://unused.invalid/v1",
                     "COPILOT_BRIDGE_API_KEY": "unused-fixture-credential-never-sent",
@@ -156,7 +159,8 @@ class Process(Isolated):
         key = "fixture-only-key-not-for-production"
         # Exercise the actual child-process startup and authenticated retry, with no npm or Copilot.
         fixture = '''\
-import http.server, json, os
+import http.server, json, os, socketserver
+from unittest import mock
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -165,7 +169,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps({"bridge_version": VERSION}).encode())
 
-http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
+# A numeric loopback fixture must not consult the host's reverse resolver.
+with mock.patch("socket.gethostbyaddr", side_effect=AssertionError("unexpected reverse lookup")):
+    socketserver.TCPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
 '''
         (self.tmp / "server.mjs").write_text(f"VERSION = {bp.BRIDGE_VERSION!r}\n" + fixture, encoding="utf-8")
         with socket.socket() as sock:
@@ -208,16 +214,18 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_fo
             def log_message(self, *a):
                 pass
 
-        srv = http.server.HTTPServer(("127.0.0.1", 0), Reject)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        os.environ["COPILOT_BRIDGE_PORT"] = str(srv.server_address[1])
-        try:
-            bp = load("bp_foreign")
-            self.assertEqual(bp._probe(), "foreign")
-            with self.assertRaisesRegex(RuntimeError, "COPILOT_BRIDGE_PORT"):
-                bp.ensure_running(wait=2)
-        finally:
-            srv.shutdown()
+        with socketserver.TCPServer(("127.0.0.1", 0), Reject) as srv:
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            os.environ["COPILOT_BRIDGE_PORT"] = str(srv.server_address[1])
+            try:
+                bp = load("bp_foreign")
+                self.assertEqual(bp._probe(), "foreign")
+                with self.assertRaisesRegex(RuntimeError, "COPILOT_BRIDGE_PORT"):
+                    bp.ensure_running(wait=2)
+            finally:
+                srv.shutdown()
+                thread.join()
 
     def test_unmanaged_url_is_never_spawned(self):
         os.environ["COPILOT_BRIDGE_BASE_URL"] = "http://127.0.0.1:1/v1"
@@ -250,17 +258,18 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_fo
         if version is None:
             version = load("bp_fake_version").BRIDGE_VERSION
         body = json.dumps({"bridge_version": version}).encode()
-        code = ("import http.server,sys\n"
+        code = ("import http.server,socketserver,sys\n"
                 "class H(http.server.BaseHTTPRequestHandler):\n"
                 f"    def do_GET(self):\n        self.send_response(200); self.end_headers(); self.wfile.write({body!r})\n"
                 "    def log_message(self,*a): pass\n"
-                "http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),H).serve_forever()\n")
+                "socketserver.TCPServer(('127.0.0.1',int(sys.argv[1])),H).serve_forever()\n")
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             free = s.getsockname()[1]
         os.environ["COPILOT_BRIDGE_PORT"] = str(free)
         proc = subprocess.Popen([sys.executable, "-c", code, str(free)])
-        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        self.addCleanup(proc.wait, timeout=5)  # unittest runs cleanups in reverse order
+        self.addCleanup(proc.kill)
         bp = load("bp_restart")
         expected_state = "ok" if version == bp.BRIDGE_VERSION else "foreign"
         for _ in range(50):

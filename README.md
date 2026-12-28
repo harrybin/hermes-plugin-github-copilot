@@ -87,7 +87,15 @@ What the bridge offers (model catalog, context sizes, Fusion, reasoning, vision,
 continuation, cost reporting) is documented in the
 [bridge README](https://github.com/harrybin/github-copilot-openai-bridge#readme).
 
-## Image companion compatibility
+## Copilot image generation
+
+Native Copilot image generation is supported by the [image companion](image-gen-companion/README.md)
+together with an image-capable bridge. It generates a PNG from a text prompt, uses Copilot quota,
+and requires an eligible signed-in account. The companion must be enabled and selected separately.
+
+**Release status:** This plugin currently pins bridge v3.0.1, which does not provide the image
+endpoint. Image generation is not available with the pinned managed bridge until a compatible
+bridge is published, pinned, and verified; it is not automatically activated by installing this plugin.
 
 Model plugin **3.1.0** adds the image companion’s `ensure_image_bridge(endpoint, api_key=…)`
 hook. It checks the registered loopback endpoint with an authenticated `/v1/sessions`
