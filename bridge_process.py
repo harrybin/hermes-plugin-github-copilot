@@ -11,24 +11,30 @@ from __future__ import annotations
 
 import atexit
 import hashlib
-import io
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
-import tarfile
+import stat
 import tempfile
 import threading
 import time
-import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
-BRIDGE_REPO = "paq85/github-copilot-openai-bridge"
-BRIDGE_VERSION = "2.0.0"  # a release tag of BRIDGE_REPO; changing it also bumps plugin.yaml (not vice versa)
-BRIDGE_FILES = ("server.mjs", "package.json", "package-lock.json")
+BRIDGE_REPO = "harrybin/github-copilot-openai-bridge"
+BRIDGE_COMMIT = "742ba5515c49e7295d312f69b8840f120b86c52a"
+BRIDGE_VERSION = "3.0.1"
+BRIDGE_FILE_SHA256 = {
+    "server.mjs": "ee0bf7bcd347d301c5c2213d96d26994c16137d922f4b44ba4ddedb1defd1c34",
+    "package.json": "905ffe3737fdea2949edd299ac21adb1625bad8633c36d51657077dda113007b",
+    "package-lock.json": "6cd6bd5553aa001cdb201fe1e26cd66202a50c52a5a1c59278d83e2647e90ffd",
+}
+BRIDGE_FILES = tuple(BRIDGE_FILE_SHA256)
 DEFAULT_PORT = 8788  # not the bridge's own 8787, so a bridge started by hand is never mistaken for ours
 USAGE_FILENAME = "copilot-bridge-usage.jsonl"
 
@@ -40,7 +46,12 @@ _log_handle = None
 
 
 def port() -> int:
-    return int(os.environ.get("COPILOT_BRIDGE_PORT", str(DEFAULT_PORT)))
+    configured = os.environ.get("COPILOT_BRIDGE_PORT")
+    if configured:
+        return int(configured)
+    profile_home = os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
+    digest = hashlib.sha256(profile_home.encode("utf-8")).digest()
+    return 20000 + int.from_bytes(digest[:2], "big") % 20000
 
 
 def base_url() -> str:
@@ -48,8 +59,61 @@ def base_url() -> str:
 
 
 def api_key() -> str:
-    # Hermes needs a non-empty key; the plugin-started bridge requires exactly this one.
-    return os.environ.get("COPILOT_BRIDGE_API_KEY") or "copilot-bridge"
+    """Return a per-profile random bridge key, persisted with owner-only permissions."""
+    override = os.environ.get("COPILOT_BRIDGE_API_KEY")
+    if override:
+        if len(override) < 32:
+            raise RuntimeError("COPILOT_BRIDGE_API_KEY must contain at least 32 characters")
+        return override
+    home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+    home.mkdir(parents=True, exist_ok=True)
+    path = home / ".copilot-bridge-key"
+    flags = os.O_RDONLY | (getattr(os, "O_NOFOLLOW", 0))
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        generated = secrets.token_hex(32)
+        temp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}")
+        tfd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(tfd, "w", encoding="ascii") as stream:
+                stream.write(generated)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.replace(temp, path)
+            except FileExistsError:
+                pass
+        finally:
+            temp.unlink(missing_ok=True)
+        try:
+            fd = os.open(path, flags)
+        except Exception as exc:
+            raise RuntimeError(f"cannot open bridge key file {path}: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError(f"{path} is not a regular file")
+        if hasattr(os, "getuid") and info.st_uid != os.getuid():
+            raise RuntimeError(f"{path} is owned by another user")
+        if os.name != "nt" and info.st_mode & 0o777 != 0o600:
+            raise RuntimeError(f"{path} permissions are not 0600")
+        with os.fdopen(fd, "r", encoding="ascii") as stream:
+            value = stream.read().strip()
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    if len(value) < 32:
+        raise RuntimeError(f"bridge key file {path} is invalid; remove it and retry")
+    return value
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _managed() -> bool:
@@ -57,18 +121,33 @@ def _managed() -> bool:
     return not os.environ.get("COPILOT_BRIDGE_BASE_URL")
 
 
+def _validated_request_url(path: str) -> str:
+    url = base_url().rstrip("/") + path
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or parsed.username or parsed.password:
+        raise RuntimeError("COPILOT_BRIDGE_BASE_URL must be HTTP(S) without embedded credentials")
+    if parsed.scheme == "http" and host not in ("127.0.0.1", "localhost", "::1"):
+        raise RuntimeError("non-loopback bridge URLs must use HTTPS")
+    return url
+
+
 def _request(path: str, timeout: float = 2.0):
-    req = urllib.request.Request(base_url() + path, headers={"Authorization": f"Bearer {api_key()}"})
-    return urllib.request.urlopen(req, timeout=timeout)
+    url = _validated_request_url(path)
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key()}"})
+    opener = urllib.request.build_opener(_NoRedirect)
+    return opener.open(req, timeout=timeout)
 
 
 def _probe() -> str:
-    """'ok' = a bridge accepting our key answers; 'down' = nothing listens; 'foreign' = something else does."""
+    """Accept only a pinned-version bridge that authenticates with our per-profile key."""
     try:
-        with _request("/sessions") as r:
-            return "ok" if r.status == 200 else "foreign"
+        with _request("/sessions") as response:
+            payload = json.load(response)
+            matches = isinstance(payload, dict) and payload.get("bridge_version") == BRIDGE_VERSION
+            return "ok" if response.status == 200 and matches else "foreign"
     except urllib.error.HTTPError:
-        return "foreign"  # e.g. 401: a bridge or other server that doesn't take our key
+        return "foreign"
     except Exception:
         return "down"
 
@@ -77,7 +156,8 @@ def running_version() -> str | None:
     """Version the bridge on our port reports; None when none runs or it is older than 1.7.0."""
     try:
         with _request("/sessions") as r:
-            version = json.load(r).get("bridge_version")
+            payload = json.load(r)
+            version = payload.get("bridge_version") if isinstance(payload, dict) else None
     except Exception:
         return None
     return version if isinstance(version, str) else None
@@ -186,11 +266,22 @@ def _which(name: str) -> str | None:
 
 
 def _child_env(**extra: str) -> dict:
-    env = {**os.environ, **extra}
+    """Pass only environment needed for Node/npm, auth state, locale and networking."""
+    allowed = {
+        "PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+        "XDG_DATA_HOME", "TEMP", "TMP", "TMPDIR", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+        "HERMES_HOME", "HERMES_DATA_DIR_SUFFIX", "COPILOT_BRIDGE_USAGE_FILE",
+        "LANG", "LC_ALL", "LC_CTYPE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NPM_CONFIG_CACHE",
+        "NPM_CONFIG_USERCONFIG", "NPM_CONFIG_REGISTRY", "NPM_CONFIG_STRICT_SSL",
+    }
+    env = {key: value for key, value in os.environ.items() if key in allowed}
+    env.update(extra)
     env["PATH"] = _clean_path(env.get("PATH", ""))
     env["COPILOT_BRIDGE_USAGE_FILE"] = str(usage_path(env))
-    # Set inside a Copilot CLI shell (e.g. Hermes started by a Copilot agent). It points the bridge's
-    # SDK at that CLI instead of its bundled runtime, and their protocol versions can differ.
+    # The SDK resolves the logged-in identity from its state directory. Do not inherit a Copilot CLI
+    # from the launching process, or any provider/API tokens from Hermes itself.
     env.pop("COPILOT_CLI_PATH", None)
     return env
 
@@ -212,8 +303,67 @@ def _hidden(detach: bool = False) -> dict:
     return {"creationflags": flags, "startupinfo": si}
 
 
+def _runtime_manifest_matches(d: Path) -> bool:
+    manifest_path = d / ".install.sha256.json"
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        roots = manifest["files"]
+        for relative, expected in roots.items():
+            path = d / relative
+            if path.is_symlink() or not path.is_file():
+                return False
+            if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+                return False
+        if not manifest.get("complete"):
+            return False
+    except Exception:
+        return False
+    actual_files = {
+        str(path.relative_to(d))
+        for root in (d / "node_modules",)
+        for path in root.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    }
+    return actual_files == set(roots)
+
+
+def _write_runtime_manifest(d: Path) -> None:
+    files = {}
+    for path in (d / "node_modules").rglob("*"):
+        if path.is_symlink():
+            raise RuntimeError(f"symlink in installed bridge runtime: {path}")
+        if path.is_file():
+            files[str(path.relative_to(d))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    payload = {"complete": True, "files": files}
+    manifest = d / ".install.sha256.json"
+    manifest.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    if os.name != "nt":
+        manifest.chmod(0o600)
+
+
+def _files_match(d: Path) -> bool:
+    if _source_dir() is not None:
+        return all((d / name).is_file() for name in BRIDGE_FILES)
+    for name, expected in BRIDGE_FILE_SHA256.items():
+        path = d / name
+        if not path.is_file() or path.is_symlink():
+            return False
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            return False
+    return True
+
+
 def _has_deps(d: Path) -> bool:
-    return (d / "server.mjs").is_file() and any(
+    if _source_dir() is not None:
+        return any(
+            (d / "node_modules" / scope / "copilot-sdk" / "package.json").is_file()
+            for scope in ("@microsoft", "@github")
+        )
+    if not _runtime_manifest_matches(d) or not _files_match(d) or d.is_symlink():
+        return False
+    return any(
         (d / "node_modules" / scope / "copilot-sdk" / "package.json").is_file()
         for scope in ("@microsoft", "@github")
     )
@@ -234,14 +384,16 @@ def _source_dir() -> Path | None:
     return Path(src) if src else None
 
 
-def bridge_url() -> str:
-    return f"https://github.com/{BRIDGE_REPO}/archive/refs/tags/v{BRIDGE_VERSION}.tar.gz"
+def bridge_url(name: str = "server.mjs") -> str:
+    if name not in BRIDGE_FILES:
+        raise ValueError(f"unknown bridge file: {name}")
+    return f"https://raw.githubusercontent.com/{BRIDGE_REPO}/{BRIDGE_COMMIT}/{name}"
 
 
 def _runtime_key() -> str:
     src = _source_dir()
     if src is None:
-        return f"v{BRIDGE_VERSION}"
+        return f"v{BRIDGE_VERSION}-{BRIDGE_COMMIT[:12]}"
     digest = hashlib.sha256()
     for name in BRIDGE_FILES:
         digest.update(name.encode() + b"\0" + (src / name).read_bytes() + b"\0")
@@ -249,28 +401,37 @@ def _runtime_key() -> str:
 
 
 def _fetch_bridge(dest: Path) -> None:
-    """Put the pinned bridge release's files into dest (download), or copy them from COPILOT_BRIDGE_SOURCE."""
+    """Copy a local source or fetch immutable, SHA-256-verified bridge files."""
     src = _source_dir()
     if src is not None:
         for name in BRIDGE_FILES:
             shutil.copy2(src / name, dest / name)
         return
-    url = bridge_url()
-    _log(f"downloading {url}")
-    with urllib.request.urlopen(url, timeout=120) as r:
-        data = r.read()
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
-        for member in tar.getmembers():
-            parts = member.name.split("/")
-            # GitHub archives hold one top-level folder; only the bridge's own top-level files are used.
-            if len(parts) == 2 and parts[1] in BRIDGE_FILES and member.isfile():
-                (dest / parts[1]).write_bytes(tar.extractfile(member).read())
-    missing = [n for n in BRIDGE_FILES if not (dest / n).is_file()]
-    if missing:
-        raise RuntimeError(f"bridge release v{BRIDGE_VERSION} from {url} lacks {', '.join(missing)}")
+    for name, expected in BRIDGE_FILE_SHA256.items():
+        url = bridge_url(name)
+        _log(f"downloading {url}")
+        with urllib.request.urlopen(url, timeout=120) as response:
+            data = response.read()
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != expected:
+            raise RuntimeError(f"bridge file {name} hash mismatch: expected {expected}, got {actual}")
+        (dest / name).write_bytes(data)
     version = json.loads((dest / "package.json").read_text(encoding="utf-8")).get("version")
     if version != BRIDGE_VERSION:
-        raise RuntimeError(f"{url} contains bridge version {version}, expected {BRIDGE_VERSION}")
+        raise RuntimeError(f"bridge commit {BRIDGE_COMMIT} contains version {version}, expected {BRIDGE_VERSION}")
+
+
+def _secure_runtime_base(base: Path) -> None:
+    base.mkdir(parents=True, exist_ok=True)
+    if base.is_symlink():
+        raise RuntimeError(f"bridge runtime directory may not be a symlink: {base}")
+    info = base.stat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise RuntimeError(f"bridge runtime path is not a directory: {base}")
+    if hasattr(os, "getuid") and info.st_uid != os.getuid():
+        raise RuntimeError(f"bridge runtime directory is owned by another user: {base}")
+    if os.name != "nt":
+        base.chmod(0o700)
 
 
 def runtime_dir() -> Path:
@@ -281,6 +442,7 @@ def runtime_dir() -> Path:
     bridge version, shared by every Hermes profile and process.
     """
     base = _runtime_base()
+    _secure_runtime_base(base)
     target = base / _runtime_key()
     if _has_deps(target):
         # Also prune here, not only after an install: an older bridge that was still running when
@@ -299,15 +461,17 @@ def runtime_dir() -> Path:
         # Install into a private staging directory, then rename it into place: concurrent Hermes
         # processes never see (or run from) a half-installed bridge.
         staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=base))
+        (staging / ".copilot-bridge-staging").write_text(BRIDGE_COMMIT, encoding="ascii")
         try:
             _fetch_bridge(staging)
             _log(f"installing bridge {target.name} dependencies into {target}")
             with open(log_path(), "ab") as log:
-                code = subprocess.run([npm, "ci", "--omit=dev", "--no-audit", "--no-fund"], cwd=staging,
+                code = subprocess.run([npm, "ci", "--ignore-scripts", "--omit=dev", "--no-audit", "--no-fund"], cwd=staging,
                                       env=_child_env(), stdin=subprocess.DEVNULL, stdout=log,
                                       stderr=subprocess.STDOUT, **_hidden()).returncode
             if code != 0:
                 raise RuntimeError(f"npm ci failed with exit code {code}; see {log_path()}")
+            _write_runtime_manifest(staging)
             try:
                 os.replace(staging, target)
             except OSError:
@@ -323,49 +487,16 @@ def _remove_stale_staging(base: Path, max_age_s: float = 3600) -> None:
     """Staging dirs left by a process that exited mid-install (e.g. a short `hermes` command)."""
     for d in base.glob(".staging-*"):
         try:
-            if time.time() - d.stat().st_mtime > max_age_s:
+            marker = d / ".copilot-bridge-staging"
+            if marker.is_file() and time.time() - d.stat().st_mtime > max_age_s:
                 shutil.rmtree(d, ignore_errors=True)
         except OSError:
             pass
 
 
 def _prune_runtimes(base: Path, keep: Path) -> None:
-    """Best-effort removal of other bridge versions.
-
-    Each is renamed away before deletion: on Windows that rename fails while a bridge still runs
-    from it, so a live runtime is never half-deleted under its running bridge; such a version is
-    retried on a later call. Old staging and trash directories are cleared here too.
-    """
+    """Remove only completed staging-trash directories carrying our ownership marker."""
     _remove_stale_staging(base)
-    for d in base.iterdir():
-        if d == keep or not d.is_dir() or d.name.startswith(".staging-"):
-            continue
-        trash = base / f".staging-old-{d.name}-{os.getpid()}"
-        try:
-            os.rename(d, trash)
-        except OSError:
-            continue
-        shutil.rmtree(trash, ignore_errors=True)
-
-
-def prepare_in_background() -> threading.Thread | None:
-    """Download and install the bridge without starting it, so the first message doesn't wait.
-
-    Called when Hermes loads the plugin (right after `hermes plugins install --enable` the running
-    gateway reloads it). Failures are only logged: first use retries and reports them.
-    """
-    if not _managed():
-        return None
-
-    def run():
-        try:
-            runtime_dir()
-        except Exception:
-            _log("background install failed (retried on first use):\n" + traceback.format_exc())
-
-    t = threading.Thread(target=run, name="copilot-bridge-install", daemon=True)
-    t.start()
-    return t
 
 
 def _idle_exit_ms() -> str:
@@ -428,71 +559,3 @@ def stop() -> None:
             p.wait(5)
         except subprocess.TimeoutExpired:
             p.kill()
-
-
-def _listener_pid(port_: int) -> int | None:
-    """PID of the process listening on 127.0.0.1:port_, or None when unknown."""
-    try:
-        if sys.platform == "win32":
-            out = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True, text=True, timeout=15,
-                                 **_hidden()).stdout
-            for line in out.splitlines():
-                cols = line.split()
-                if len(cols) >= 5 and cols[3].upper() == "LISTENING" and cols[1].rsplit(":", 1)[-1] == str(port_):
-                    return int(cols[4])
-            return None
-        out = subprocess.run(["lsof", "-t", f"-iTCP:{port_}", "-sTCP:LISTEN"], capture_output=True, text=True,
-                             timeout=15).stdout.split()
-        return int(out[0]) if out else None
-    except Exception:
-        return None
-
-
-def stop_running_bridge(wait: float = 10.0) -> bool:
-    """Stop whatever bridge answers on our port, whoever started it. True when one was stopped.
-
-    Only a server that accepts this plugin's key is touched (a foreign server is left alone).
-    """
-    if not _managed() or _probe() != "ok":
-        return False
-    pid = _listener_pid(port())
-    if pid is None or pid == os.getpid():
-        return False
-    _log(f"stopping bridge pid {pid} on port {port()}")
-    try:
-        if sys.platform == "win32":
-            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, timeout=15, **_hidden())
-        else:
-            os.kill(pid, 15)
-    except Exception:
-        _log("could not stop the bridge:\n" + traceback.format_exc())
-        return False
-    deadline = time.monotonic() + wait
-    while time.monotonic() < deadline and _probe() != "down":
-        time.sleep(0.2)
-    return True
-
-
-def restart_with_gateway() -> bool:
-    """When this process is a Hermes gateway, replace the running bridge once per gateway process.
-
-    The bridge is detached and shared, so it outlives a gateway restart and a stale one (older
-    plugin version, old model list) would otherwise keep serving. Restarting the gateway loads this
-    plugin again; stopping the bridge here makes the next use start the pinned version afresh.
-    A bridge that already runs the pinned version is kept: stopping it would drop every live
-    Copilot session (and their prompt cache) for nothing. Other Hermes processes using the bridge
-    simply see it restart. Returns True when one was stopped.
-    """
-    if os.environ.get("_HERMES_GATEWAY") != "1" or not _managed():
-        return False
-    if os.environ.get("COPILOT_BRIDGE_GATEWAY_PID") == str(os.getpid()):
-        return False  # this gateway process already did it (plugin reloaded within the process)
-    os.environ["COPILOT_BRIDGE_GATEWAY_PID"] = str(os.getpid())
-    # A local checkout (COPILOT_BRIDGE_SOURCE) changes without a version bump, so it always restarts.
-    if _source_dir() is None and running_version() == BRIDGE_VERSION:
-        _log(f"gateway (re)start: the running bridge is already v{BRIDGE_VERSION}, keeping its sessions")
-        return False
-    stopped = stop_running_bridge()
-    if stopped:
-        _log("gateway (re)start: replaced the running bridge")
-    return stopped

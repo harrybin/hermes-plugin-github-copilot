@@ -283,11 +283,7 @@ async def status():
     }
     try:
         bridge = _bridge_process()
-        request = urllib.request.Request(
-            bridge.base_url().rstrip("/") + "/sessions",
-            headers={"Authorization": f"Bearer {bridge.api_key()}"},
-        )
-        with urllib.request.urlopen(request, timeout=2) as response:
+        with bridge._request("/sessions", timeout=2) as response:
             payload = json.load(response)
         if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
             return result

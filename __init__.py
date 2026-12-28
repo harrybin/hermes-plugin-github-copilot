@@ -1,9 +1,8 @@
 """Hermes model-provider plugin: GitHub Copilot through the GitHub Copilot OpenAI bridge.
 
 Selecting provider `copilot-bridge` (config `model.provider: copilot-bridge`, `--provider copilot-bridge`
-or `/model`) runs the bridge (https://github.com/paq85/github-copilot-openai-bridge) in the
-background. The plugin downloads and installs the pinned bridge release as soon as Hermes loads it;
-the bridge starts on first use and exits by itself when idle.
+or `/model`) installs a reviewed, hash-pinned bridge from this project's fork on first use and runs it
+in the background. Merely enabling the plugin performs no download and starts no process.
 """
 
 import importlib.util
@@ -140,6 +139,7 @@ register_provider(
         env_vars=("COPILOT_BRIDGE_API_KEY", "COPILOT_BRIDGE_BASE_URL"),
         base_url=_bp.base_url(),
         auth_type="api_key",
+        strict_client=True,
         default_aux_model="claude-haiku-5.5",
         fallback_models=FALLBACK_MODELS,
         supports_vision=True,
@@ -148,8 +148,5 @@ register_provider(
 
 _register_pricing()
 
-# A (re)started gateway replaces a stale, detached bridge left over from before the restart.
-_bp.restart_with_gateway()
-
-# Get the bridge ready right away (download + npm ci), so the first message doesn't wait for it.
-_bp.prepare_in_background()
+# Do not download, install, start, probe, or terminate anything while Hermes merely loads the plugin.
+# The first request that selects this provider runs ensure_running() and performs the reviewed install.

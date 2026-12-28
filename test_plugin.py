@@ -6,6 +6,7 @@ Set COPILOT_BRIDGE_SOURCE=<bridge checkout> to install from a local bridge inste
 
 import http.server
 import importlib.util
+import json
 import os
 import shutil
 import socket
@@ -62,7 +63,7 @@ class Bridge(Isolated):
             url = bp.ensure_running()
             self.assertEqual(url, "http://127.0.0.1:18781/v1")
             runtime = bp.runtime_dir()
-            self.assertEqual(runtime.name, f"v{bp.BRIDGE_VERSION}")
+            self.assertEqual(runtime.name, f"v{bp.BRIDGE_VERSION}-{bp.BRIDGE_COMMIT[:12]}")
             self.assertTrue((runtime / "node_modules" / "@microsoft" / "copilot-sdk").is_dir())
             self.assertEqual(bp.ensure_running(), url, "second call reuses the running bridge")
             models = bp.list_models()
@@ -92,7 +93,7 @@ class Bridge(Isolated):
             bp1.ensure_running()
             runtime = bp1.runtime_dir()
             self.assertTrue(runtime.name.startswith("local-"))
-            self.assertFalse(old.exists(), "older bridge versions are pruned")
+            self.assertTrue(old.exists(), "old runtimes are retained rather than guessed/deleted")
             self.assertIn("auto", bp1.list_models())
         finally:
             bp1.stop()
@@ -100,7 +101,7 @@ class Bridge(Isolated):
         started = time.monotonic()
         self.assertEqual(bp2.runtime_dir(), runtime, "a fresh snapshot reuses the installed bridge")
         self.assertLess(time.monotonic() - started, 5, "reuse must not reinstall")
-        self.assertEqual([p.name for p in (self.tmp / "runtime").iterdir()], [runtime.name], "no staging leftovers")
+        self.assertEqual(sorted(p.name for p in (self.tmp / "runtime").iterdir()), sorted([runtime.name, old.name]), "no staging leftovers")
 
     def assert_loopback_only(self, port):
         # The machine's own non-loopback address (no packet is sent for a UDP connect).
@@ -118,8 +119,11 @@ class Bridge(Isolated):
 
 class Process(Isolated):
     def test_recognizes_microsoft_sdk_install(self):
+        os.environ["COPILOT_BRIDGE_SOURCE"] = str(self.tmp)
         bp = load("bp_microsoft_sdk")
         (self.tmp / "server.mjs").touch()
+        (self.tmp / "package.json").write_text("{}", encoding="utf-8")
+        (self.tmp / "package-lock.json").write_text("{}", encoding="utf-8")
         sdk = self.tmp / "node_modules" / "@microsoft" / "copilot-sdk"
         sdk.mkdir(parents=True)
         self.assertFalse(bp._has_deps(self.tmp))
@@ -149,33 +153,34 @@ class Process(Isolated):
     def test_unmanaged_url_is_never_spawned(self):
         os.environ["COPILOT_BRIDGE_BASE_URL"] = "http://127.0.0.1:1/v1"
         bp = load("bp_unmanaged")
-        self.assertIsNone(bp.prepare_in_background(), "no install for a bridge the user runs")
         with self.assertRaises(RuntimeError):
             bp.ensure_running(wait=1)
 
-    def test_installed_bridge_start_prunes_old_versions(self):
-        # An older bridge still running during the update keeps its directory then; the next start
-        # of the installed version removes it (no download or npm needed).
-        os.environ.pop("COPILOT_BRIDGE_SOURCE", None)
+    def test_installed_bridge_start_retains_other_versions(self):
+        os.environ["COPILOT_BRIDGE_SOURCE"] = str(self.tmp)
+        for name in ("server.mjs", "package.json", "package-lock.json"):
+            (self.tmp / name).write_text("{}" if name != "server.mjs" else "", encoding="utf-8")
         bp = load("bp_prune")
         base = self.tmp / "runtime"
-        target = base / f"v{bp.BRIDGE_VERSION}"
+        target = base / bp._runtime_key()
         (target / "node_modules" / "@microsoft" / "copilot-sdk").mkdir(parents=True)
-        (target / "server.mjs").write_text("")
+        for name in bp.BRIDGE_FILES:
+            shutil.copy2(self.tmp / name, target / name)
         (target / "node_modules" / "@microsoft" / "copilot-sdk" / "package.json").write_text("{}")
         (base / "v0.0.1").mkdir()
         (base / "v0.0.1" / "server.mjs").write_text("")
         stale = base / ".staging-old-v0.0.0-1"
         stale.mkdir()
-        os.utime(stale, (time.time() - 7200, time.time() - 7200))
-        fresh = base / ".staging-abc"  # another process's install in progress
+        fresh = base / ".staging-abc"
         fresh.mkdir()
         self.assertEqual(bp.runtime_dir(), target)
-        self.assertEqual(sorted(p.name for p in base.iterdir()), sorted([target.name, fresh.name]))
+        self.assertEqual(sorted(p.name for p in base.iterdir()), sorted([target.name, "v0.0.1", fresh.name, stale.name]))
 
     def _fake_bridge(self, version=None):
         import subprocess
-        body = b"{}" if version is None else b'{"bridge_version": "%s"}' % version.encode()
+        if version is None:
+            version = load("bp_fake_version").BRIDGE_VERSION
+        body = json.dumps({"bridge_version": version}).encode()
         code = ("import http.server,sys\n"
                 "class H(http.server.BaseHTTPRequestHandler):\n"
                 f"    def do_GET(self):\n        self.send_response(200); self.end_headers(); self.wfile.write({body!r})\n"
@@ -188,61 +193,47 @@ class Process(Isolated):
         proc = subprocess.Popen([sys.executable, "-c", code, str(free)])
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
         bp = load("bp_restart")
+        expected_state = "ok" if version == bp.BRIDGE_VERSION else "foreign"
         for _ in range(50):
-            if bp._probe() == "ok":
+            if bp._probe() == expected_state:
                 break
             time.sleep(0.1)
-        self.assertEqual(bp._probe(), "ok")
+        self.assertEqual(bp._probe(), expected_state)
         return bp, proc
 
-    def test_gateway_start_replaces_a_running_bridge_once(self):
+    def test_load_has_no_gateway_restart_hook(self):
         bp, proc = self._fake_bridge()
         os.environ["_HERMES_GATEWAY"] = "1"
-        self.assertTrue(bp.restart_with_gateway())
-        proc.wait(10)
-        self.assertEqual(bp._probe(), "down")
-        self.assertFalse(bp.restart_with_gateway(), "only once per gateway process")
-
-    def test_gateway_start_replaces_a_bridge_of_another_version(self):
-        bp, proc = self._fake_bridge(version="0.0.1")
-        self.assertEqual(bp.running_version(), "0.0.1")
-        os.environ["_HERMES_GATEWAY"] = "1"
-        self.assertTrue(bp.restart_with_gateway())
-        proc.wait(10)
-        self.assertEqual(bp._probe(), "down")
-
-    def test_gateway_start_keeps_a_bridge_that_already_runs_the_pinned_version(self):
-        bp, proc = self._fake_bridge(version=load("bp_pin").BRIDGE_VERSION)
-        os.environ["_HERMES_GATEWAY"] = "1"
-        os.environ.pop("COPILOT_BRIDGE_SOURCE", None)
-        self.assertFalse(bp.restart_with_gateway(), "live sessions must survive a gateway restart")
+        self.assertFalse(hasattr(bp, "restart_with_gateway"))
+        self.assertFalse(hasattr(bp, "stop_running_bridge"))
         self.assertIsNone(proc.poll())
         self.assertEqual(bp._probe(), "ok")
 
-    def test_gateway_start_with_a_local_checkout_always_replaces_the_bridge(self):
-        bp, proc = self._fake_bridge(version=load("bp_pin2").BRIDGE_VERSION)
-        os.environ["_HERMES_GATEWAY"] = "1"
-        os.environ["COPILOT_BRIDGE_SOURCE"] = str(Path(__file__).parent)
-        self.assertTrue(bp.restart_with_gateway())
-        proc.wait(10)
-
-    def test_non_gateway_process_leaves_the_bridge_alone(self):
-        bp, proc = self._fake_bridge()
-        os.environ.pop("_HERMES_GATEWAY", None)
-        self.assertFalse(bp.restart_with_gateway())
+    def test_other_bridge_version_is_rejected_without_stopping_it(self):
+        bp, proc = self._fake_bridge(version="0.0.1")
+        self.assertEqual(bp.running_version(), "0.0.1")
+        self.assertEqual(bp._probe(), "foreign")
         self.assertIsNone(proc.poll())
 
-    def test_unmanaged_bridge_is_never_stopped(self):
+    def test_non_gateway_process_never_stops_bridge(self):
+        bp, proc = self._fake_bridge()
+        os.environ.pop("_HERMES_GATEWAY", None)
+        self.assertFalse(hasattr(bp, "restart_with_gateway"))
+        self.assertIsNone(proc.poll())
+
+    def test_unmanaged_bridge_has_no_stop_hook(self):
         bp, proc = self._fake_bridge()
         os.environ["_HERMES_GATEWAY"] = "1"
         os.environ["COPILOT_BRIDGE_BASE_URL"] = bp.base_url()
-        self.assertFalse(bp.restart_with_gateway())
+        self.assertFalse(hasattr(bp, "stop_running_bridge"))
         self.assertIsNone(proc.poll())
 
-    def test_pinned_release_url(self):
+    def test_pinned_bridge_file_urls_and_hashes(self):
         bp = load("bp_url")
-        self.assertEqual(bp.bridge_url(),
-                         f"https://github.com/paq85/github-copilot-openai-bridge/archive/refs/tags/v{bp.BRIDGE_VERSION}.tar.gz")
+        for name, expected in bp.BRIDGE_FILE_SHA256.items():
+            self.assertEqual(bp.bridge_url(name),
+                             f"https://raw.githubusercontent.com/{bp.BRIDGE_REPO}/{bp.BRIDGE_COMMIT}/{name}")
+            self.assertRegex(expected, r"^[0-9a-f]{64}$")
         self.assertEqual(bp.DEFAULT_PORT, 8788)
 
     def test_children_get_no_console_window(self):
@@ -278,6 +269,26 @@ class SpawnEnvironment(unittest.TestCase):
             env = bp._child_env(PORT="1")
         self.assertNotIn("COPILOT_CLI_PATH", env)
         self.assertEqual(env["PORT"], "1")
+
+    def test_child_env_does_not_leak_provider_tokens(self):
+        bp = load("bp_child_env_tokens")
+        with mock.patch.dict(os.environ, {
+            "OPENAI_API_KEY": "secret-openai",
+            "COPILOT_GITHUB_TOKEN": "secret-copilot",
+            "GH_TOKEN": "secret-github",
+            "GITHUB_TOKEN": "secret-github-2",
+        }):
+            env = bp._child_env(PORT="1")
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertNotIn("COPILOT_GITHUB_TOKEN", env)
+        self.assertNotIn("GH_TOKEN", env)
+        self.assertNotIn("GITHUB_TOKEN", env)
+
+    def test_weak_api_key_override_is_rejected(self):
+        bp = load("bp_weak_key")
+        with mock.patch.dict(os.environ, {"COPILOT_BRIDGE_API_KEY": "short"}):
+            with self.assertRaisesRegex(RuntimeError, "32"):
+                bp.api_key()
 
     def test_root_and_named_profile_pass_same_absolute_usage_file_to_bridge(self):
         bp = load("bp_usage_env")
@@ -440,7 +451,7 @@ class UsageDashboard(unittest.TestCase):
             self.assertEqual(self.api.build_summary("all")["totals"]["requests"], 4)
             shared.parent.mkdir()
             shutil.copyfile(self.usage_file, shared)
-            with mock.patch.object(self.api.urllib.request, "urlopen", side_effect=OSError):
+            with mock.patch.object(self.api._bridge_process(), "_request", side_effect=OSError):
                 status = asyncio.run(self.api.status())
             self.assertEqual(Path(status["usage_file"]), shared)
             self.assertTrue(status["usage_file_exists"])
@@ -542,10 +553,14 @@ class Registration(Isolated):
             self.assertIn(m[:-len("-900k")], fb, f"{m} has no base model, so Hermes shows no toggle")
         self.assertEqual(len(fb), len(set(fb)), "no duplicate fallback ids")
         key, _source = p.resolve_api_key_secret()
-        self.assertEqual(key, "copilot-bridge", "the plugin supplies its own key: nothing to configure after install")
+        self.assertGreaterEqual(len(key), 32, "the plugin supplies a strong per-profile key")
+        key_path = Path(os.environ["HERMES_HOME"]) / ".copilot-bridge-key"
+        self.assertEqual(key_path.read_text(encoding="ascii"), key)
+        if os.name != "nt":
+            self.assertEqual(key_path.stat().st_mode & 0o777, 0o600)
         # Hermes' model pickers list only providers with a pool credential: seed the plugin's key.
         (row,) = p.seed_pool_credentials(suppressed_sources=frozenset(), explicitly_configured=False)
-        self.assertEqual(row["access_token"], "copilot-bridge")
+        self.assertEqual(row["access_token"], key)
         self.assertEqual(row["base_url"], p.base_url)
         self.assertTrue(row["source"].startswith("manual:"), "desktop pickers list only explicit (manual:) pool entries")
         suppress, _hints = p.remove_credential_source(row["source"])
@@ -553,8 +568,9 @@ class Registration(Isolated):
         self.assertIsNone(p.remove_credential_source("manual:other"), "other entries use Hermes' generic removal")
         self.assertEqual(p.seed_pool_credentials(suppressed_sources=frozenset(suppress),
                                                  explicitly_configured=True), [], "`hermes auth remove` sticks")
-        os.environ["COPILOT_BRIDGE_API_KEY"] = "custom"
-        self.assertEqual(p.seed_pool_credentials(suppressed_sources=frozenset(), explicitly_configured=False)[0]["access_token"], "custom")
+        os.environ["COPILOT_BRIDGE_API_KEY"] = "custom-key-with-at-least-32-characters"
+        self.assertEqual(p.seed_pool_credentials(suppressed_sources=frozenset(), explicitly_configured=False)[0]["access_token"],
+                         "custom-key-with-at-least-32-characters")
 
     def test_cost_is_priced_from_the_aiu_the_bridge_reports(self):
         from decimal import Decimal
