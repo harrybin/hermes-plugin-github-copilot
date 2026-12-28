@@ -116,14 +116,14 @@ def proxy_pids():
 
 
 def stop_proxy(apply: bool) -> None:
+    """Report bridge processes but never infer/kill a PID from a command-line substring."""
     procs = proxy_pids()
     for pid, cmd in procs:
-        say(f"  [process] node pid {pid}: {cmd[:140]}")
-        if apply:
-            subprocess.run(["taskkill", "/PID", str(pid), "/F"] if os.name == "nt" else ["kill", str(pid)],
-                           capture_output=True)
+        say(f"  [process] node pid {pid}: {cmd[:140]} (left running; exits after idle timeout)")
     if not procs:
         say("  [process] no bridge node process running")
+    if apply and procs:
+        say("  !! Stop only a process you explicitly identify; automatic PID termination was removed")
 
 
 def homes(root: Path, only):
@@ -162,16 +162,23 @@ def main():
                     say(f"  [file] {log}")
                     if a.apply:
                         log.unlink(missing_ok=True)
+            key_file = home / ".copilot-bridge-key"
+            if key_file.is_file():
+                say(f"  [file] {key_file}")
+                if a.apply:
+                    key_file.unlink(missing_ok=True)
 
     if not a.keep_runtime:
         cache = Path(os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-        runtimes = [Path(os.environ["COPILOT_BRIDGE_RUNTIME_DIR"]) if os.environ.get("COPILOT_BRIDGE_RUNTIME_DIR")
-                    else cache / "hermes-plugin-github-copilot",
-                    Path(os.environ["COPILOT_PROXY_RUNTIME_DIR"]).parent if os.environ.get("COPILOT_PROXY_RUNTIME_DIR")
-                    else cache / "copilot-openai-proxy"]  # legacy copilot-proxy plugin
+        custom_runtime = os.environ.get("COPILOT_BRIDGE_RUNTIME_DIR")
+        if custom_runtime:
+            say(f"Shared runtime: {custom_runtime} (custom path left untouched; delete it manually after inspection)")
+            runtimes = [cache / "copilot-openai-proxy"]
+        else:
+            runtimes = [cache / "hermes-plugin-github-copilot", cache / "copilot-openai-proxy"]
         say("Shared runtime (downloaded bridge):")
         for rt in runtimes:
-            rmtree(rt, a.apply)
+            say(f"  [dir] {rt} (left untouched; stop bridge and delete manually after inspection)")
 
     if a.apply:
         say("Leftovers after apply: " + ("; ".join(found) if found else "none"))

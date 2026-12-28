@@ -2,7 +2,7 @@
 
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) model-provider plugin that lets
 Hermes use your GitHub Copilot subscription. It runs the
-[GitHub Copilot OpenAI bridge](https://github.com/paq85/github-copilot-openai-bridge) for you:
+[GitHub Copilot OpenAI bridge](https://github.com/harrybin/github-copilot-openai-bridge) for you:
 the plugin downloads a pinned bridge release, installs it and starts it in the background, so there
 is nothing to clone, build or run by hand.
 
@@ -14,19 +14,20 @@ is nothing to clone, build or run by hand.
 ## Install
 
 ```bash
-hermes plugins install paq85/hermes-plugin-github-copilot --enable
+hermes plugins install harrybin/hermes-plugin-github-copilot --enable
 ```
 
 That is the whole setup. Then pick the provider like any other, e.g.
 `hermes --provider copilot-bridge -m auto` (or `hermes model` / `/model`, where it is listed as
-**GitHub Copilot (bridge)**). The install asks no questions and needs no API key or other config:
-the plugin supplies the placeholder key Hermes requires.
+**GitHub Copilot (bridge)**). The install asks no questions and needs no external API key. On first
+use the plugin creates a random per-profile bridge key in `$HERMES_HOME/.copilot-bridge-key` (mode
+0600 on POSIX) and adds only its local provider credential to the Hermes picker.
 
 Plugins are **per Hermes profile**: install and enable the plugin in each profile that should use it.
 
 ```bash
 # A specific profile
-hermes -p <profile> plugins install paq85/hermes-plugin-github-copilot --enable
+hermes -p <profile> plugins install harrybin/hermes-plugin-github-copilot --enable
 
 # From a local checkout (on Windows use two slashes after file:, e.g. file://C:/...)
 hermes -p <profile> plugins install "file://C:/path/to/hermes-plugin-github-copilot" --enable
@@ -43,20 +44,16 @@ model:
 
 ## How it works
 
-- **Download and install.** This plugin version pins bridge release **v2.0.0**
-  (`BRIDGE_VERSION` in `bridge_process.py`). As soon as Hermes loads the plugin (right after
-  `plugins install --enable`, the running gateway reloads it), the plugin downloads that release
-  from GitHub, runs `npm ci` and keeps it in a per-user directory:
-  `%LOCALAPPDATA%\hermes-plugin-github-copilot\bridge\v2.0.0` on Windows,
-  `~/.cache/hermes-plugin-github-copilot/bridge/v2.0.0` elsewhere. It is shared by every Hermes
-  profile and process; when a plugin update pins a newer bridge, the old version is removed once
-  nothing runs from it. If that first install hasn't finished (or failed), the first message does it.
-  Bridge v2 uses the [Microsoft Copilot SDK](https://github.com/microsoft/copilot-sdk)
-  (`@microsoft/copilot-sdk`), whose npm package ships the native runtime for Windows, macOS and
-  Linux (x64 and arm64); the launcher also still recognizes older `@github/copilot-sdk` builds.
-- **Start on demand.** When you use the provider, the plugin starts the bridge on `127.0.0.1:8788`
-  and points Hermes at it. One bridge serves every Hermes process on that port and exits by
-  itself after `COPILOT_BRIDGE_IDLE_MINUTES` without requests. The bridge requires the plugin's
+- **Install only on first provider use.** Enabling/importing the plugin performs no download and
+  starts no process. The first request for `copilot-bridge` fetches exactly the reviewed commit
+  `742ba5515c49e7295d312f69b8840f120b86c52a` of bridge **v3.0.1** from the `harrybin` fork,
+  verifies each of `server.mjs`, `package.json` and `package-lock.json` against hard-coded SHA-256
+  hashes, then runs `npm ci --ignore-scripts --omit=dev`. It keeps the installed tree in a per-user
+  cache (`v3.0.1-742ba5515c49`). Old runtime directories are retained rather than recursively
+  guessed and deleted.
+- **Start on demand.** When you use the provider, the plugin starts the bridge on a profile-stable
+  loopback port (or `COPILOT_BRIDGE_PORT`) and points Hermes at it. One bridge serves every process
+  in the profile on that port and exits by itself after `COPILOT_BRIDGE_IDLE_MINUTES` without requests. The bridge requires the plugin's
   key, so a different server on the port is reported instead of used.
 - **Hermes owns context compaction.** Bridge v1.5.0 and later turn off Copilot's own session compaction, so
   Hermes alone decides when and how to compact (its `compression` settings). If a prompt no
@@ -64,8 +61,8 @@ model:
   answers with a context-length error and Hermes compacts and retries.
 - **One Copilot session per Hermes conversation.** Every request carries the Hermes session id
   (`session_key`), so the bridge continues that conversation's own Copilot session and explains
-  when it can't. A gateway restart keeps a bridge that already runs the pinned version, so live
-  sessions and the prompt cache survive it (an older bridge is still replaced).
+  when it can't. Gateway restart never probes arbitrary listeners or terminates bridge processes;
+  a running v3 bridge keeps its sessions until its idle timeout.
 - **Local only, no windows.** The bridge listens on `127.0.0.1` only. On Windows, `npm ci` and
   the bridge start without a console window, so nothing pops up, even when Hermes has no console.
 - **Packaged Hermes on Windows.** The Hermes desktop app puts its own bundled tools (node, npm,
@@ -77,9 +74,9 @@ model:
 
 | Env var | Default | Purpose |
 | ------- | ------- | ------- |
-| `COPILOT_BRIDGE_PORT` | `8788` | Port of the plugin-started bridge |
+| `COPILOT_BRIDGE_PORT` | profile-stable | Defaults to a deterministic 20000–39999 port derived from `HERMES_HOME`; set explicitly only if needed |
 | `COPILOT_BRIDGE_BASE_URL` | unset | Use a bridge you run yourself; the plugin then never downloads or starts one |
-| `COPILOT_BRIDGE_API_KEY` | `copilot-bridge` | Optional. Key Hermes sends and the plugin-started bridge requires |
+| `COPILOT_BRIDGE_API_KEY` | generated per profile | Optional 32+ char override; stored by default in `.copilot-bridge-key` with owner-only permissions |
 | `COPILOT_BRIDGE_IDLE_MINUTES` | `30` | Bridge exits after this many idle minutes (`0` = never) |
 | `COPILOT_BRIDGE_STOP_ON_EXIT` | unset | Stop the bridge when the Hermes process that started it exits |
 | `COPILOT_BRIDGE_RUNTIME_DIR` | per-user cache | Where downloaded bridge versions are installed |
@@ -88,7 +85,7 @@ model:
 
 What the bridge offers (model catalog, context sizes, Fusion, reasoning, vision, session
 continuation, cost reporting) is documented in the
-[bridge README](https://github.com/paq85/github-copilot-openai-bridge#readme).
+[bridge README](https://github.com/harrybin/github-copilot-openai-bridge#readme).
 
 ## Choosing a model: auto or a specific model, not a Fusion tier
 
@@ -96,7 +93,7 @@ Fusion tiers (`fusion`, `fusion-high`, `fusion-max`) route **each request** to a
 model, and Copilot enforces that model's context window per request. Hermes learns one context
 window when a chat starts and keeps it for the whole session, so it cannot follow that. The
 bridge therefore advertises one conservative window (200k) for `auto` and every Fusion tier (see
-[the bridge README](https://github.com/paq85/github-copilot-openai-bridge#context-windows-of-auto-and-fusion)).
+[the bridge README](https://github.com/harrybin/github-copilot-openai-bridge#context-windows-of-auto-and-fusion)).
 
 Why Hermes can't track Fusion dynamically:
 
@@ -184,8 +181,11 @@ Agents can do all of this for you: the repo ships a skill, [`skills/copilot-brid
 
 - **Another profile still has the plugin.** Plugins are per profile; run `hermes -p <profile> plugins list` for each one, and remove it everywhere (`plugins.enabled` in that profile's `config.yaml` should no longer list `copilot-bridge`).
 - **The running Hermes process still has the provider registered.** Hermes discovers provider plugins by adding new ones and never un-registers a removed one, so the entry stays until you **restart the gateway** (`hermes gateway restart`; closing the desktop app leaves it running) and reopen the desktop app.
-- **Gateway restarts replace the bridge.** The bridge is detached and shared, so it would outlive a gateway restart. When the plugin loads inside a Hermes gateway (`_HERMES_GATEWAY=1`), it stops the bridge already listening on the port (only one that accepts the plugin's key, and never a bridge you run yourself via `COPILOT_BRIDGE_BASE_URL`); the next use starts the pinned version. This happens once per gateway process.
-- **The bridge process** exits by itself when idle; to stop it immediately, end the `node` process listening on port 8788. The downloaded bridge (`%LOCALAPPDATA%\hermes-plugin-github-copilot\`) and the bridge log and usage JSONL can be deleted.
+- **A stale running bridge remains detached.** Gateway startup never kills a listener. The old
+  process exits after its configured idle timeout. To switch immediately, stop the node process that
+  the user deliberately started, or use `COPILOT_BRIDGE_PORT` for a different bridge instance.
+- **The bridge process** exits by itself when idle. The downloaded bridge cache, bridge log and
+  usage JSONL can be deleted once that process has exited.
 
 ## Development
 
