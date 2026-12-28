@@ -29,7 +29,10 @@ same kinds of leftovers under its own names.
    restarted with `hermes gateway restart` (Hermes core only adds providers on rescan, never removes;
    closing the desktop app leaves the gateway running).
 
-Source checkouts of the plugin or the bridge are NOT touched.
+Source checkouts of the plugin or the bridge are NOT touched. If the optional
+`copilot-bridge-image` backend was installed separately, restore that profile's previous `image_gen`
+settings and run `hermes plugins remove copilot-bridge-image` for that profile. The script does not
+remove the optional backend or cached images.
 
 ## Procedure
 1. Dry run (default, changes nothing, prints findings):

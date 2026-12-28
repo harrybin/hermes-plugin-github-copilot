@@ -6,6 +6,9 @@ Hermes use your GitHub Copilot subscription. It runs the
 the plugin downloads a pinned bridge release, installs it and starts it in the background, so there
 is nothing to clone, build or run by hand.
 
+The repository also includes an optional [native image-generation companion](image-gen-companion/).
+It requires an image-capable upstream bridge release; the bridge pinned here does not yet support it.
+
 ## Requirements
 
 - Node.js 20.19+ on the 20.x line, or Node.js 22.12+ (Node.js 21 is not supported; tested on 24 and 26)
@@ -196,7 +199,9 @@ COPILOT_BRIDGE_SOURCE=../github-copilot-openai-bridge python -m unittest test_pl
 
 The tests that start the bridge need Node.js, a signed-in Copilot CLI and access to GitHub (they
 download the pinned release); with `COPILOT_BRIDGE_SOURCE` set, one of them installs from that
-local bridge checkout instead. `AGENTS.md` has the versioning and release rules.
+local bridge checkout instead. The [companion tests](image-gen-companion/#offline-integration-tests)
+exercise Hermes' native `image_generate` against an authenticated loopback fixture without Copilot
+credentials. `AGENTS.md` has the versioning and release rules.
 
 ## Files
 
@@ -204,6 +209,7 @@ local bridge checkout instead. `AGENTS.md` has the versioning and release rules.
 - `bridge_process.py` — downloads, installs, starts and stops the bridge (no Hermes imports)
 - `dashboard/` — usage dashboard backend API
 - `desktop/` — Hermes Desktop usage dashboard
+- `image-gen-companion/` — optional native image-generation backend and its offline tests
 - `test_plugin.py` — tests
 - `skills/copilot-bridge-uninstall/` — agent skill that removes the plugin from every profile
 - `AGENTS.md` — guidance for coding agents
