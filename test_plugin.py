@@ -747,9 +747,13 @@ class Registration(Isolated):
         import re
         bp = load("bp_versions")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn(f"v{bp.BRIDGE_VERSION}", readme, "README names the pinned bridge release")
+        self.assertIn(f"`{bp.BRIDGE_COMMIT}` of bridge **v{bp.BRIDGE_VERSION}**", readme)
+        self.assertIn(f"`v{bp.BRIDGE_VERSION}-{bp.BRIDGE_COMMIT[:12]}`", readme)
         version = re.search(r"^version:\s*(\S+)", (ROOT / "plugin.yaml").read_text(), re.M).group(1)
         self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+        self.assertIn(f"Model plugin **{version}** pins bridge **v{bp.BRIDGE_VERSION}**", readme)
+        companion_readme = (ROOT / "image-gen-companion" / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f"model plugin **{version}** pins bridge **v{bp.BRIDGE_VERSION}**", companion_readme)
 
 
 if __name__ == "__main__":

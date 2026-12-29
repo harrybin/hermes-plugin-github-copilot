@@ -5,7 +5,7 @@ This companion routes the built-in `image_generate` tool to the GitHub Copilot b
 ## Requirements
 
 - Hermes with the native `ImageGenProvider` plugin API and Pillow.
-- The **same profile** needs `copilot-bridge` model plugin 3.1.0 or later, which provides the `ensure_image_bridge` hook and pins bridge 3.1.0 with `POST /v1/images/generations`. Model plugin 3.0.0 lacks the hook.
+- The **same profile** needs the `copilot-bridge` model plugin with the `ensure_image_bridge` hook (introduced in 3.1.0). Use 3.1.1 or later for the workspace cleanup fixes: model plugin **3.1.1** pins bridge **v3.1.2**, which serves `POST /v1/images/generations` and can exit when idle even if temporary workspace removal fails. If you run the bridge yourself, update it separately to the version pinned by your model plugin.
 - The bridge API must use `127.0.0.1` or `::1` with a base path of `/v1`. Use the profile's own Hermes process, not a process routing a turn into a different profile. Bootstrap and image requests both go directly to the registered URL without using environment proxies or following redirects. Use only a trusted local listener: the probe sends the profile bearer key to that endpoint, and its authenticated version response is a compatibility check, not proof of process ownership or the listener's executable bytes.
 
 ## Install and select

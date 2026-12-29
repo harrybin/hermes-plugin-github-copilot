@@ -1,5 +1,5 @@
 name: copilot-bridge
 kind: model-provider
-version: 3.1.0
+version: 3.1.1
 description: Hardened GitHub Copilot provider via a hash-pinned local SDK bridge from harrybin's reviewed fork (Node.js 20.19+ and signed-in Copilot CLI)
 author: Harry Binkle

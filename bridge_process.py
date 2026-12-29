@@ -27,12 +27,12 @@ import urllib.request
 from pathlib import Path
 
 BRIDGE_REPO = "harrybin/github-copilot-openai-bridge"
-BRIDGE_COMMIT = "36d38088666723a3889650faadb4ba43903ec41f"
-BRIDGE_VERSION = "3.1.0"
+BRIDGE_COMMIT = "0c28994a716cbe82e5156c13bb35ba5853e8965d"
+BRIDGE_VERSION = "3.1.2"
 BRIDGE_FILE_SHA256 = {
-    "server.mjs": "564b00b1bb8faa4c008afb2052ef09644907bc434b5d0f6f7208e425b2b65067",
-    "package.json": "2e26b067f824f81aeec680f80b9ca048cf561c8e68d8292dd3724f704b26eabe",
-    "package-lock.json": "6b40e1ece2a5d536b314a6a951992163f576dfdc73239a216addc8af6f23f1bb",
+    "server.mjs": "3acb21a543f19af7528d672d012426e96dc56fef31ee6b18277554aa6300320c",
+    "package.json": "4c6d12ee06b768ad0c75638ff5b08b91e406c53aed056d496c07cc29b30d12cd",
+    "package-lock.json": "30962bd2de7c22948b54ada5f7029e5a2a2d5bd65a50b517f8aacb73dcb5fcbe",
 }
 BRIDGE_FILES = tuple(BRIDGE_FILE_SHA256)
 DEFAULT_PORT = 8788  # not the bridge's own 8787, so a bridge started by hand is never mistaken for ours
