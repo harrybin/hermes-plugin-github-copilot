@@ -1,12 +1,17 @@
 import base64
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
+from socketserver import TCPServer
 from unittest.mock import patch
 
 
@@ -14,6 +19,30 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "copilot-bridge-image"
 PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
 KEY = "fixture-not-a-production-credential"
+_GATEWAY_CHILD = "--gateway-check-child"
+
+
+def _deny_gateway_child_process(event, _args):
+    # Audit the direct OS entry points as well as subprocess so an installer
+    # cannot escape the in-process socket guard by launching another process.
+    if event in {
+        "subprocess.Popen", "os.system", "os.exec", "os.spawn", "os.posix_spawn",
+        "os.fork", "os.forkpty", "os.startfile", "os.startfile/2", "pty.spawn",
+        "_posixsubprocess.fork_exec", "_winapi.CreateProcess",
+    }:
+        raise AssertionError(f"unexpected gateway child process: {event}")
+
+
+def _gateway_media_collector():
+    # Newer Hermes loads dotenv through env_loader; older versions and SDKs
+    # can import load_dotenv directly. Patch the sources before gateway.run.
+    with patch("dotenv.load_dotenv", return_value=False), patch(
+        "dotenv.main.load_dotenv", return_value=False
+    ), patch("hermes_cli.env_loader.load_hermes_dotenv", return_value=[]):
+        if "gateway.run" in sys.modules:
+            raise AssertionError("the gateway attachment check requires a cold gateway.run import")
+        from gateway.run import _collect_auto_append_media_tags
+    return _collect_auto_append_media_tags
 
 
 class BridgeHandler(BaseHTTPRequestHandler):
@@ -50,8 +79,23 @@ class NativeTool(unittest.TestCase):
     def setUpClass(cls):
         directory = cls.enterClassContext(tempfile.TemporaryDirectory(prefix="hermes-copilot-image-"))
         cls.home = Path(directory)
-        cls.bridge = HTTPServer(("127.0.0.1", 0), BridgeHandler)
+        cls.bridge = TCPServer(("127.0.0.1", 0), BridgeHandler)
         cls.addClassCleanup(cls.bridge.server_close)
+
+        # Guard only this test class, before importing Hermes or dispatching a tool.
+        fixture_address = cls.bridge.server_address
+        cls.fixture_url = f"http://127.0.0.1:{fixture_address[1]}/v1"
+
+        def fixture_only(connect):
+            def guarded(sock, address):
+                if sock.family != socket.AF_INET or address != fixture_address:
+                    raise AssertionError("socket connection outside the Copilot fixture")
+                return connect(sock, address)
+            return guarded
+
+        for method in ("connect", "connect_ex"):
+            cls.enterClassContext(patch.object(socket.socket, method, fixture_only(getattr(socket.socket, method))))
+
         thread = threading.Thread(target=cls.bridge.serve_forever, daemon=True)
         thread.start()
         cls.addClassCleanup(thread.join)
@@ -70,8 +114,9 @@ class NativeTool(unittest.TestCase):
             # Keep gateway import from starting Hermes's detached scratch pruner.
             "TMPDIR": str(test_tmp),
             "HERMES_BUNDLED_PLUGINS": str(cls.home / "empty-bundled-plugins"),
+            "HERMES_MANAGED_DIR": str(cls.home / "empty-managed-dir"),
             "HERMES_ENABLE_PROJECT_PLUGINS": "0",
-            "COPILOT_BRIDGE_BASE_URL": f"http://127.0.0.1:{cls.bridge.server_port}/v1",
+            "COPILOT_BRIDGE_BASE_URL": cls.fixture_url,
             "COPILOT_BRIDGE_API_KEY": "",
         }))
         key_file = cls.home / ".copilot-bridge-key"
@@ -95,7 +140,72 @@ class NativeTool(unittest.TestCase):
         from tools.image_generation_tool import _handle_image_generate
         return json.loads(_handle_image_generate({"prompt": "Draw a lighthouse", **args}))
 
-    def test_native_tool_posts_prompt_and_saves_image_in_this_profile(self):
+    def test_connections_to_another_loopback_port_are_blocked(self):
+        # Reserve a different port without listening. Neither API can connect to it.
+        with socket.socket() as other, socket.socket() as client:
+            other.bind(("127.0.0.1", 0))
+            for connect in (client.connect, client.connect_ex):
+                with self.subTest(connect=connect.__name__):
+                    with self.assertRaisesRegex(AssertionError, "outside the Copilot fixture"):
+                        connect(other.getsockname())
+
+    def _run_gateway_check(self, check):
+        # A from-import can retain the dotenv mock after its patch ends. Keep the
+        # gateway import and the real fixture dispatch in a one-shot interpreter.
+        with tempfile.TemporaryDirectory(dir=self.home / "tmp") as sandbox:
+            env = {name: os.environ[name] for name in (
+                "PATH", "PYTHONPATH", "COPILOT_MODEL_PLUGIN_SOURCE", "SYSTEMROOT",
+                "LANG", "LC_ALL", "LC_CTYPE",
+            ) if name in os.environ}
+            env.update(
+                HOME=sandbox, USERPROFILE=sandbox, TMPDIR=sandbox, TMP=sandbox, TEMP=sandbox,
+                HERMES_DISABLE_LAZY_INSTALLS="1", PYTHONDONTWRITEBYTECODE="1",
+            )
+            result = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), _GATEWAY_CHILD, f"NativeTool.{check}", "-v"],
+                env=env, capture_output=True, text=True, timeout=120,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_gateway_child_disables_lazy_installs_and_blocks_process_spawns(self):
+        self._run_gateway_check("_check_gateway_child_process_policy")
+
+    def _check_gateway_child_process_policy(self):
+        for name in ("HERMES_DISABLE_LAZY_INSTALLS", "PYTHONDONTWRITEBYTECODE"):
+            with self.subTest(setting=name):
+                self.assertEqual(os.environ.get(name), "1")
+        with self.subTest(setting="sys.dont_write_bytecode"):
+            self.assertTrue(sys.dont_write_bytecode)
+
+        # If the guard is missing, the probe only runs a no-op interpreter.
+        command = [sys.executable, "-I", "-S", "-c", "pass"]
+        with self.subTest(spawn="subprocess.Popen"):
+            with self.assertRaisesRegex(AssertionError, r"unexpected gateway child process: subprocess\.Popen"):
+                subprocess.run(command, check=True, timeout=10)
+        if hasattr(os, "posix_spawn"):
+            with self.subTest(spawn="os.posix_spawn"):
+                with self.assertRaisesRegex(AssertionError, r"unexpected gateway child process: os\.posix_spawn"):
+                    os.waitpid(os.posix_spawn(command[0], command, os.environ), 0)
+
+    def test_native_tool_caches_png_for_gateway_attachment_in_this_profile(self):
+        self._run_gateway_check("_check_gateway_attachment_with_conflicting_dotenv")
+
+    def _check_gateway_attachment_with_conflicting_dotenv(self):
+        from dotenv import load_dotenv
+
+        def load_conflicting_dotenv(*args, **kwargs):
+            return load_dotenv(stream=io.StringIO(
+                "COPILOT_BRIDGE_BASE_URL=http://127.0.0.1:1/v1\n"
+                "COPILOT_BRIDGE_API_KEY=conflicting-test-key\n"
+            ), override=True)
+
+        with patch("dotenv.load_dotenv", load_conflicting_dotenv), patch(
+            "dotenv.main.load_dotenv", load_conflicting_dotenv
+        ), patch("hermes_cli.env_loader.load_hermes_dotenv", load_conflicting_dotenv):
+            _collect_auto_append_media_tags = _gateway_media_collector()
+
+        self.assertEqual(os.environ["COPILOT_BRIDGE_BASE_URL"], self.fixture_url)
+        self.assertEqual(os.environ["COPILOT_BRIDGE_API_KEY"], "")
         result = self.generate()
         self.assertTrue(result["success"], result)
         self.assertEqual(result["provider"], NAME)
@@ -106,9 +216,19 @@ class NativeTool(unittest.TestCase):
             ("GET", "/v1/sessions", True, None),
             ("POST", "/v1/images/generations", True, {"prompt": "Draw a lighthouse"}),
         ])
-
+        messages = [
+            {"role": "assistant", "tool_calls": [{"id": "img", "function": {"name": "image_generate"}}]},
+            {"role": "tool", "tool_call_id": "img", "content": json.dumps(result)},
+        ]
+        self.assertEqual(_collect_auto_append_media_tags(messages), ([f"MEDIA:{path}"], False))
+        self.assertEqual(_collect_auto_append_media_tags(messages, history_media_paths={str(path)}),
+                         ([], False))
 
     def test_posts_literal_utf8_prompt_without_echoing_media_marker(self):
+        self._run_gateway_check("_check_utf8_prompt_gateway_attachment")
+
+    def _check_utf8_prompt_gateway_attachment(self):
+        _collect_auto_append_media_tags = _gateway_media_collector()
         prompt = "Leuchttürme 🌊 — a sign reading MEDIA: example"
         result = self.generate(prompt=prompt)
         self.assertTrue(result["success"], result)
@@ -116,8 +236,6 @@ class NativeTool(unittest.TestCase):
         self.assertEqual(self.bridge.calls[-1][3], {"prompt": prompt})
         self.assertNotIn("prompt", result)
         self.assertNotIn("MEDIA:", json.dumps(result))
-
-        from gateway.run import _collect_auto_append_media_tags
 
         messages = [
             {"role": "assistant", "tool_calls": [{"id": "img", "function": {"name": "image_generate"}}]},
@@ -303,8 +421,7 @@ class NativeTool(unittest.TestCase):
     def test_bootstrap_uses_registered_endpoint_after_environment_changes(self):
         from providers import get_provider_profile
 
-        self.assertEqual(get_provider_profile("copilot-bridge").base_url,
-                         f"http://127.0.0.1:{self.bridge.server_port}/v1")
+        self.assertEqual(get_provider_profile("copilot-bridge").base_url, self.fixture_url)
         with patch.dict(os.environ, {
             "COPILOT_BRIDGE_BASE_URL": "https://unused.invalid/v1",
             "http_proxy": "http://proxy.invalid:9", "no_proxy": "",
@@ -333,4 +450,9 @@ class NativeTool(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == [_GATEWAY_CHILD]:
+        del sys.argv[1]
+        # Only the isolated interpreter is barred from spawning; discovery and
+        # the parent test runner can still start that interpreter.
+        sys.addaudithook(_deny_gateway_child_process)
     unittest.main()

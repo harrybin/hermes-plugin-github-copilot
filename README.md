@@ -6,6 +6,9 @@ Hermes use your GitHub Copilot subscription. It runs the
 the plugin downloads a pinned bridge release, installs it and starts it in the background, so there
 is nothing to clone, build or run by hand.
 
+For text-to-image with an eligible Copilot account, see the optional [native image companion](#copilot-image-generation)
+and the [Copilot image-generation skill](skills/copilot-image-generation/SKILL.md).
+
 ## Requirements
 
 - Node.js 20.19+ on the 20.x line, or Node.js 22.12+ (Node.js 21 is not supported; tested on 24 and 26)
@@ -104,8 +107,26 @@ request, without following redirects or using environment proxies. On managed in
 it starts the bridge on that same registered port if needed; it never starts a
 self-managed bridge. Normal chat clients still use the existing startup path.
 
-This hook does not add an image API to the pinned bridge release. The image companion
-also requires a bridge that serves `POST /v1/images/generations`.
+The companion requires `POST /v1/images/generations`, which the fork's pinned bridge v3.1.2 serves.
+Before probing, bootstrapping, resolving a bearer, or sending a prompt for image generation,
+obtain the user's explicit consent to use the exact trusted loopback URL registered for the
+active profile (including its port and `/v1` path). This is an operator requirement: the fork
+companion does not store or enforce a consent receipt. A successful authenticated probe does not
+establish ownership of the listener or identify the Copilot account it uses.
+
+### Install the optional usage skill
+
+Plugin installation does not make this skill available to the agent. From a reviewed checkout
+of this repository, copy `skills/copilot-image-generation/` into the intended profile's `skills/`
+directory, so that `<profile-home>/skills/copilot-image-generation/SKILL.md` exists. Use the
+directory containing the profile's `config.yaml` as `<profile-home>`; `hermes config path`
+(or `hermes -p <profile> config path` for a named profile) shows that config path.
+
+Run `hermes skills list --source local` (or `hermes -p <profile> skills list --source local`)
+to verify that `copilot-image-generation` is listed, then start a fresh agent session in that
+profile. Copying the skill does not install or activate the image backend or change provider
+selection. Follow the [companion setup](image-gen-companion/README.md) separately, only after
+obtaining consent for the intended endpoint.
 
 ## Choosing a model: auto or a specific model, not a Fusion tier
 
@@ -224,6 +245,8 @@ local bridge checkout instead. `AGENTS.md` has the versioning and release rules.
 - `bridge_process.py` — downloads, installs, starts and stops the bridge (no Hermes imports)
 - `dashboard/` — usage dashboard backend API
 - `desktop/` — Hermes Desktop usage dashboard
+- `image-gen-companion/` — optional native image backend and its offline tests
 - `test_plugin.py` — tests
 - `skills/copilot-bridge-uninstall/` — agent skill that removes the plugin from every profile
+- `skills/copilot-image-generation/` — agent skill for routing native image requests through Copilot
 - `AGENTS.md` — guidance for coding agents
