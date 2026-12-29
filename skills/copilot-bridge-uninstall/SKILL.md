@@ -30,9 +30,11 @@ same kinds of leftovers under its own names.
    closing the desktop app leaves the gateway running).
 
 Source checkouts of the plugin or the bridge are NOT touched. If the optional
-`copilot-bridge-image` backend was installed separately, restore that profile's previous `image_gen`
-settings and run `hermes plugins remove copilot-bridge-image` for that profile. The script does not
-remove the optional backend or cached images.
+`copilot-bridge-image` backend was installed separately, first revoke image approval by deleting
+`.copilot-bridge-image-approval.tmp` from the root of each affected Hermes profile (even if the
+backend was already removed). This does not cancel requests already in flight. Then restore each
+profile's previous `image_gen` settings and run `hermes plugins remove copilot-bridge-image` for
+that profile. The script does not remove the approval receipt, optional backend or cached images.
 
 ## Procedure
 1. Dry run (default, changes nothing, prints findings):

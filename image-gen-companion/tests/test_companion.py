@@ -3,10 +3,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
+from socketserver import TCPServer
 from unittest.mock import patch
 
 
@@ -14,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "copilot-bridge-image"
 PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
 KEY = "fixture-not-a-production-credential"
+APPROVAL_FILE = ".copilot-bridge-image-approval.tmp"
 
 
 class BridgeHandler(BaseHTTPRequestHandler):
@@ -28,7 +32,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(body).encode())
 
     def do_GET(self):
-        authorized = self.headers.get("Authorization") == f"Bearer {KEY}"
+        authorized = self.headers.get("Authorization") == f"Bearer {self.server.key}"
         self.server.calls.append(("GET", self.path, authorized, None))
         if authorized and self.server.sessions_redirect:
             self.reply({}, 302, Location=self.server.sessions_redirect)
@@ -36,7 +40,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self.reply({"bridge_version": self.server.bridge_version}, 200 if authorized else 401)
 
     def do_POST(self):
-        authorized = self.headers.get("Authorization") == f"Bearer {KEY}"
+        authorized = self.headers.get("Authorization") == f"Bearer {self.server.key}"
         self.server.raw_request = self.rfile.read(int(self.headers['Content-Length']))
         self.server.calls.append(("POST", self.path, authorized, json.loads(self.server.raw_request)))
         if not authorized:
@@ -50,7 +54,9 @@ class NativeTool(unittest.TestCase):
     def setUpClass(cls):
         directory = cls.enterClassContext(tempfile.TemporaryDirectory(prefix="hermes-copilot-image-"))
         cls.home = Path(directory)
-        cls.bridge = HTTPServer(("127.0.0.1", 0), BridgeHandler)
+        cls.pythonpath = os.environ.get("PYTHONPATH", "")
+        cls.bridge = TCPServer(("127.0.0.1", 0), BridgeHandler)
+        cls.endpoint = f"http://127.0.0.1:{cls.bridge.server_address[1]}/v1"
         cls.addClassCleanup(cls.bridge.server_close)
         thread = threading.Thread(target=cls.bridge.serve_forever, daemon=True)
         thread.start()
@@ -72,21 +78,30 @@ class NativeTool(unittest.TestCase):
             "HERMES_BUNDLED_PLUGINS": str(cls.home / "empty-bundled-plugins"),
             "HERMES_ENABLE_PROJECT_PLUGINS": "0",
             "HERMES_DISABLE_LAZY_INSTALLS": "1",
-            "COPILOT_BRIDGE_BASE_URL": f"http://127.0.0.1:{cls.bridge.server_port}/v1",
+            "COPILOT_BRIDGE_BASE_URL": cls.endpoint,
             # Use upstream's real resolver with a synthetic credential, not a fork key file.
             "COPILOT_BRIDGE_API_KEY": KEY,
         }, clear=True))
         companion = cls.home / "plugins" / NAME
         companion.mkdir()
-        for filename in ("plugin.yaml", "__init__.py"):
-            if (ROOT / filename).is_file():
-                shutil.copyfile(ROOT / filename, companion / filename)
+        for filename in ("plugin.yaml", "__init__.py", "consent.py"):
+            shutil.copyfile(ROOT / filename, companion / filename)
         (cls.home / "config.yaml").write_text(
-            f"plugins:\n  enabled: [{NAME}]\n  disabled: [basic]\nimage_gen:\n  provider: {NAME}\n",
-            encoding="utf-8")
+            f"plugins:\n  enabled: [{NAME}]\n  disabled: [basic]\n"
+            f"image_gen:\n  provider: {NAME}\n", encoding="utf-8")
+        proc = cls.approve(cls.home, cls.endpoint)
+        if proc.returncode != 0:
+            raise AssertionError(proc.stdout + proc.stderr)
+        # Exercise the normal model-provider startup before using images in this process.
+        # The configured fixture URL is unmanaged, so loading the model plugin never installs anything.
+        from providers import get_provider_profile
+        profile = get_provider_profile("copilot-bridge")
+        if profile is None or profile.base_url != cls.endpoint:
+            raise AssertionError("Copilot model provider did not register the fixture endpoint")
 
     def setUp(self):
         self.bridge.calls = []
+        self.bridge.key = KEY
         self.bridge.sessions_redirect = None
         self.bridge.image_reply = ({"data": [{"b64_json": PNG_B64}]}, 200, {})
 
@@ -106,6 +121,247 @@ class NativeTool(unittest.TestCase):
             ("POST", "/v1/images/generations", True, {"prompt": "Draw a lighthouse"}),
         ])
 
+    @staticmethod
+    def approve(home, endpoint):
+        command = home / "plugins" / NAME / "consent.py"
+        return subprocess.run([sys.executable, str(command), "approve", str(home), endpoint],
+                              capture_output=True, text=True, timeout=30)
+
+    def approve_profile(self, home, endpoint):
+        before = self.bridge.calls.copy()
+        proc = self.approve(home, endpoint)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.bridge.calls, before, "approval must not contact the listener")
+
+    def profile_env(self, home):
+        return dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home),
+                    XDG_CONFIG_HOME=str(self.home / "xdg-config"),
+                    HERMES_HOME=str(home), PYTHONPATH=self.pythonpath, PYTHONDONTWRITEBYTECODE="1")
+
+    def run_hermes_python(self, home, script, *args, env=None):
+        try:
+            proc = subprocess.run([sys.executable, "-c", script, *args],
+                                  env=env or self.profile_env(home), capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired as exc:
+            self.fail(f"Hermes subprocess timeout: {exc.stdout!r} {exc.stderr!r}")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return proc.stdout
+
+    def create_fixture_profile(self, name, *, legacy_config=False):
+        home = self.home / "profiles" / name
+        shutil.copytree(self.home / "plugins", home / "plugins")
+        config = f"plugins:\n  enabled: [{NAME}]\n  disabled: [basic]\nimage_gen:\n  provider: {NAME}\n"
+        if legacy_config:
+            config += f"  copilot_bridge_trusted_endpoint: {self.endpoint}\n"
+        (home / "config.yaml").write_text(config, encoding="utf-8")
+        return home
+
+    def use_shared_managed_listener(self):
+        # Both processes have the managed endpoint and built-in bearer, not a profile-specific key.
+        self.bridge.key = "copilot-bridge"
+        runtime = self.home / "offline-runtime" / f"v{self.bridge.bridge_version}"
+        sdk = runtime / "node_modules" / "@microsoft" / "copilot-sdk"
+        sdk.mkdir(parents=True, exist_ok=True)
+        (sdk / "package.json").write_text("{}", encoding="utf-8")
+        (runtime / "server.mjs").touch()  # No download and no Copilot SDK execution.
+
+    def managed_env(self, home):
+        env = self.profile_env(home)
+        env.update(COPILOT_BRIDGE_RUNTIME_DIR=str(self.home / "offline-runtime"),
+                   COPILOT_BRIDGE_PORT=str(self.bridge.server_address[1]))
+        env.pop("COPILOT_BRIDGE_BASE_URL")
+        env.pop("COPILOT_BRIDGE_API_KEY")
+        env.pop("_HERMES_GATEWAY", None)
+        return env
+
+    def dispatch_in_profile(self, home, *, warm_gateway=False):
+        return json.loads(self.run_hermes_python(home, """
+import json, os, sys
+from unittest.mock import patch
+from providers import get_provider_profile
+from tools.image_generation_tool import _handle_image_generate, check_image_generation_requirements
+profile = get_provider_profile("copilot-bridge")
+assert profile.base_url == sys.argv[1]
+if sys.argv[3] == "gateway":
+    os.environ["_HERMES_GATEWAY"] = "1"
+resolve = type(profile).resolve_api_key_secret
+with patch.object(type(profile), "resolve_api_key_secret", autospec=True, side_effect=resolve) as spy:
+    print(json.dumps([check_image_generation_requirements(),
+                      json.loads(_handle_image_generate({"prompt": sys.argv[2]})), spy.call_count]))
+""", self.endpoint, home.name, "gateway" if warm_gateway else "cli", env=self.managed_env(home)))
+
+    def assert_profile_can_generate(self, home, *, warm_gateway=False):
+        available, result, bearer_reads = self.dispatch_in_profile(home, warm_gateway=warm_gateway)
+        self.assertTrue(available, result)
+        self.assertTrue(result["success"], result)
+        self.assertEqual(bearer_reads, 1)
+        self.assertEqual(Path(result["image"]).parent, home / "cache/generated/images")
+        self.assertEqual(self.bridge.calls, [
+            ("GET", "/v1/sessions", True, None),
+            ("POST", "/v1/images/generations", True, {"prompt": home.name}),
+        ])
+        self.bridge.calls.clear()
+
+    def assert_profile_cannot_generate(self, home):
+        cached = sorted(home.glob("cache/generated/images/*"))
+        available, result, bearer_reads = self.dispatch_in_profile(home)
+        self.assertEqual((bearer_reads, self.bridge.calls), (0, []),
+                         "an unapproved profile resolved a bearer or contacted the listener")
+        self.assertFalse(available, result)
+        self.assertEqual(result["error_type"], "bridge_not_trusted", result)
+        self.assertEqual(sorted(home.glob("cache/generated/images/*")), cached)
+
+    def test_managed_listener_shared_by_two_profiles_requires_each_profiles_opt_in(self):
+        self.use_shared_managed_listener()
+        trusted = self.create_fixture_profile("trusted")
+        self.approve_profile(trusted, self.endpoint)
+        self.assert_profile_can_generate(trusted, warm_gateway=True)
+        self.assert_profile_cannot_generate(self.create_fixture_profile("untrusted"))
+
+    def test_cold_gateway_image_dispatch_never_triggers_chat_probe_without_approval(self):
+        self.use_shared_managed_listener()
+        for name, approval in (("cold-unapproved", None), ("cold-stale", "http://127.0.0.1:1/v1")):
+            with self.subTest(name=name):
+                self.bridge.calls.clear()
+                home = self.create_fixture_profile(name)
+                if approval:
+                    self.approve_profile(home, approval)
+                env = dict(self.managed_env(home), _HERMES_GATEWAY="1")
+                result = json.loads(self.run_hermes_python(home, """
+import json
+from tools.image_generation_tool import _handle_image_generate, check_image_generation_requirements
+print(json.dumps([check_image_generation_requirements(),
+                  json.loads(_handle_image_generate({"prompt": "do not send"}))]))
+""", env=env))
+                self.assertEqual(self.bridge.calls, [], "cold image dispatch triggered the chat gate's probe")
+                self.assertFalse(result[0], result)
+                self.assertEqual(result[1]["error_type"],
+                                 "not_configured" if approval else "bridge_not_trusted", result)
+
+    def test_cold_cli_with_stale_approval_does_not_schedule_bridge_install(self):
+        home = self.create_fixture_profile("cold-cli-stale")
+        self.approve_profile(home, "http://127.0.0.1:1/v1")
+        runtime = home / "uninstalled-runtime"
+        env = dict(self.managed_env(home), COPILOT_BRIDGE_RUNTIME_DIR=str(runtime))
+        for action in ("availability", "dispatch"):
+            with self.subTest(action=action):
+                result, installs = json.loads(self.run_hermes_python(home, """
+import json, sys, threading
+from unittest.mock import patch
+
+starts = []
+start = threading.Thread.start
+
+def record_start(thread):
+    if thread.name == "copilot-bridge-install":
+        # Record scheduling synchronously without letting the worker download or run npm.
+        starts.append(thread.name)
+    else:
+        start(thread)
+
+with patch.object(threading.Thread, "start", record_start):
+    from tools.image_generation_tool import _handle_image_generate, check_image_generation_requirements
+    if sys.argv[1] == "availability":
+        result = check_image_generation_requirements()
+    else:
+        result = json.loads(_handle_image_generate({"prompt": "do not send"}))
+print(json.dumps([result, starts]))
+""", action, env=env))
+                self.assertEqual(installs, [], f"cold CLI {action} scheduled a bridge install")
+                self.assertFalse(runtime.exists())
+                self.assertEqual(self.bridge.calls, [])
+                if action == "availability":
+                    self.assertFalse(result)
+                else:
+                    self.assertFalse(result["success"], result)
+                    self.assertIn(result["error_type"], ("not_configured", "bridge_not_trusted"), result)
+
+    def test_hermes_clones_cannot_use_source_profiles_approval(self):
+        self.use_shared_managed_listener()
+        source = self.create_fixture_profile("clone-source", legacy_config=True)
+        self.approve_profile(source, self.endpoint)
+        self.assert_profile_can_generate(source)
+        for mode in ("config", "all"):
+            with self.subTest(mode=mode):
+                self.bridge.calls.clear()
+                name = "cloned-" + mode
+                cloned = Path(self.run_hermes_python(self.home, """
+import sys
+from hermes_cli.profiles import create_profile
+print(create_profile(sys.argv[1], clone_from=sys.argv[2], clone_all=sys.argv[3] == 'all',
+                     clone_config=sys.argv[3] == 'config', no_alias=True))
+""", name, source.name, mode).splitlines()[-1])
+                self.assertEqual(cloned, self.home / "profiles" / name)
+                self.assertIn(self.endpoint, (cloned / "config.yaml").read_text(encoding="utf-8"))
+                self.assertTrue((cloned / "plugins" / NAME / "plugin.yaml").is_file())
+                self.assert_profile_cannot_generate(cloned)
+                self.assertFalse((cloned / APPROVAL_FILE).exists())
+                self.approve_profile(cloned, self.endpoint)
+                self.assert_profile_can_generate(cloned)
+
+    def test_hermes_import_at_original_path_requires_new_approval(self):
+        self.use_shared_managed_listener()
+        source = self.create_fixture_profile("import-source", legacy_config=True)
+        self.approve_profile(source, self.endpoint)
+        self.assert_profile_can_generate(source)
+        archive = self.home / "offline-profile-export.tar.gz"
+        imported = Path(self.run_hermes_python(self.home, """
+from pathlib import Path
+import sys
+from hermes_cli.profiles import export_profile, import_profile
+source, archive = map(Path, sys.argv[1:])
+export_profile(source.name, str(archive))
+source.rename(source.with_name('before-import'))
+print(import_profile(str(archive), name=source.name))
+""", str(source), str(archive)).splitlines()[-1])
+        self.assertEqual(imported, source)
+        self.assertIn(self.endpoint, (imported / "config.yaml").read_text(encoding="utf-8"))
+        self.assertTrue((imported / "plugins" / NAME / "plugin.yaml").is_file())
+        # Export's text redactor can rewrite plugin source. Refresh only the plugin code,
+        # leaving the imported config and any profile-root approval state untouched.
+        shutil.copytree(self.home / "plugins", imported / "plugins", dirs_exist_ok=True)
+        self.assert_profile_cannot_generate(imported)
+        self.assertFalse((imported / APPROVAL_FILE).exists())
+
+    def test_copy_to_replaced_profile_directory_cannot_reuse_approval(self):
+        self.use_shared_managed_listener()
+        source = self.create_fixture_profile("copy-source", legacy_config=True)
+        self.approve_profile(source, self.endpoint)
+        self.assert_profile_can_generate(source)
+        old = source.rename(source.with_name("before-copy"))
+        shutil.copytree(old, source)
+        self.assertEqual((source / APPROVAL_FILE).read_bytes(), (old / APPROVAL_FILE).read_bytes())
+        self.assert_profile_cannot_generate(source)
+
+    def test_only_literal_registered_endpoint_counts_as_consent(self):
+        receipt = self.home / APPROVAL_FILE
+        original = receipt.read_bytes()
+        self.addCleanup(receipt.write_bytes, original)
+        for value in ("${COPILOT_BRIDGE_BASE_URL}", self.endpoint + "/", "true", "[", "null",
+                      "http://example.test/v1"):
+            with self.subTest(value=value):
+                self.assertNotEqual(self.approve(self.home, value).returncode, 0)
+                self.assertEqual(receipt.read_bytes(), original)
+        self.approve_profile(self.home, "http://127.0.0.1:1/v1")
+        self.assertEqual(self.generate()["error_type"], "bridge_not_trusted")
+        receipt.write_bytes(original + b"\n")
+        self.assertEqual(self.generate()["error_type"], "bridge_not_trusted")
+        self.assertEqual(self.bridge.calls, [])
+
+    def test_worker_config_snapshot_cannot_supply_profile_consent(self):
+        from tools.image_generation_tool import _get_plugin_provider
+
+        provider = _get_plugin_provider(NAME)
+        receipt = self.home / APPROVAL_FILE
+        self.addCleanup(receipt.write_bytes, receipt.read_bytes())
+        receipt.unlink()
+        # Hermes may return a frozen, effective worker config even from read_raw_config().
+        with patch("hermes_cli.config.read_raw_config", return_value={
+            "image_gen": {"copilot_bridge_trusted_endpoint": self.endpoint},
+        }):
+            self.assertFalse(provider.is_available())
+            self.assertEqual(provider.generate("Draw a lighthouse")["error_type"], "bridge_not_trusted")
+        self.assertEqual(self.bridge.calls, [])
 
     def test_posts_literal_utf8_prompt_without_echoing_media_marker(self):
         prompt = "Leuchttürme 🌊 — a sign reading MEDIA: example"
@@ -302,8 +558,7 @@ class NativeTool(unittest.TestCase):
     def test_bootstrap_uses_registered_endpoint_after_environment_changes(self):
         from providers import get_provider_profile
 
-        self.assertEqual(get_provider_profile("copilot-bridge").base_url,
-                         f"http://127.0.0.1:{self.bridge.server_port}/v1")
+        self.assertEqual(get_provider_profile("copilot-bridge").base_url, self.endpoint)
         with patch.dict(os.environ, {
             "COPILOT_BRIDGE_BASE_URL": "https://unused.invalid/v1",
             "http_proxy": "http://proxy.invalid:9", "no_proxy": "",

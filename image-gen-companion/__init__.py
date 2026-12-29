@@ -2,11 +2,11 @@
 
 import base64
 import json
+import os
 from http.client import HTTPException
 from io import BytesIO
 from struct import error as StructError
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
 from urllib.request import (
     HTTPRedirectHandler,
     ProxyHandler,
@@ -23,11 +23,23 @@ from agent.image_gen_provider import (
     success_response,
 )
 from agent.provider_media import save_bytes
-from hermes_constants import get_process_hermes_home, get_routing_process_hermes_home, hermes_home_key
+from hermes_constants import (
+    get_hermes_home,
+    get_process_hermes_home,
+    get_routing_process_hermes_home,
+    hermes_home_key,
+)
+
+from .consent import approved_endpoint, bridge_endpoint
 
 
 NAME = "copilot-bridge-image"
 MODEL = "copilot-native"
+_APPROVAL_REQUIRED = (
+    "This profile has not approved the registered Copilot bridge URL for images. "
+    "Use the companion's offline consent.py approve command only if you trust the listener "
+    "and accept possible sharing with other profiles."
+)
 # The bridge allows up to 600s for generation; leave time for its reply (including HTTP 504).
 IMAGE_SOCKET_TIMEOUT_SECONDS = 610
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
@@ -48,23 +60,17 @@ def _same_process_profile():
 
 
 def _get_bridge_profile():
-    from providers import get_provider_profile
+    import providers
+    from agent.safe_worker_policy import safe_worker_enabled
 
-    profile = get_provider_profile("copilot-bridge")
+    # A model-provider scan can run the chat plugin's installer or gateway restart
+    # probe before we can compare its registered URL with the approved endpoint.
+    # Use only what normal model-provider initialization has already registered.
+    bound_layer = getattr(providers, "_bound_home_layer", None)
+    if not callable(bound_layer) or safe_worker_enabled():
+        return None
+    profile = bound_layer()[0].registry.get("copilot-bridge")
     return profile if getattr(profile, "name", None) == "copilot-bridge" else None
-
-
-def _bridge_endpoint(base_url):
-    endpoint = (base_url or "").rstrip("/")
-    parsed = urlsplit(endpoint)
-    netloc = {"127.0.0.1": "127.0.0.1", "::1": "[::1]"}.get(parsed.hostname)
-    port = parsed.port
-    if netloc and port is not None:
-        netloc += f":{port}"
-    if (parsed.scheme not in {"http", "https"} or not netloc or port == 0
-            or endpoint != f"{parsed.scheme}://{netloc}/v1"):
-        raise ValueError("invalid loopback bridge URL")
-    return endpoint
 
 
 def _decode_png(encoded):
@@ -99,9 +105,12 @@ class CopilotBridgeImageProvider(ImageGenProvider):
         if not _same_process_profile():
             return False
         try:
+            approved = approved_endpoint(get_hermes_home())
+            if approved is None:
+                return False
             profile = _get_bridge_profile()
             return (callable(getattr(profile, "ensure_image_bridge", None))
-                    and bool(_bridge_endpoint(profile.base_url)))
+                    and approved == bridge_endpoint(profile.base_url))
         except Exception:
             return False
 
@@ -121,19 +130,25 @@ class CopilotBridgeImageProvider(ImageGenProvider):
             return error_response(error="Run Copilot image generation in this profile's own Hermes process.",
                                   error_type="profile_mismatch", **fields)
         try:
+            approved = approved_endpoint(get_hermes_home())
+            if approved is None:
+                return error_response(error=_APPROVAL_REQUIRED, error_type="bridge_not_trusted", **fields)
             profile = _get_bridge_profile()
             if profile is None:
-                return error_response(error="Install the copilot-bridge model-provider plugin in this profile.",
+                return error_response(error="Install the copilot-bridge model-provider plugin in this profile "
+                                            "and load it normally before using image generation.",
                                       error_type="not_configured", **fields)
             bootstrap = getattr(profile, "ensure_image_bridge", None)
             if not callable(bootstrap):
-                return error_response(error="Update the copilot-bridge model-provider plugin to a version with safe image bootstrap.",
+                return error_response(error="Update the copilot-bridge model-provider plugin to a version with the image bootstrap hook.",
                                       error_type="not_configured", **fields)
             try:
-                endpoint = _bridge_endpoint(profile.base_url)
+                endpoint = bridge_endpoint(profile.base_url)
             except ValueError:
                 return error_response(error="Configure a direct loopback Copilot bridge URL ending in /v1.",
                                       error_type="invalid_bridge_url", **fields)
+            if approved != endpoint:
+                return error_response(error=_APPROVAL_REQUIRED, error_type="bridge_not_trusted", **fields)
             key, _ = profile.resolve_api_key_secret()
             if not isinstance(key, str) or not key or "\r" in key or "\n" in key:
                 return error_response(error="No usable bearer credential from the Copilot bridge model plugin.",

@@ -8,6 +8,8 @@ is nothing to clone, build or run by hand.
 
 The repository also includes an optional [native image-generation companion](image-gen-companion/).
 It requires an image-capable upstream bridge release; the bridge pinned here does not yet support it.
+Each profile must explicitly approve its image endpoint; cloning or importing the profile does not copy approval.
+The companion cannot verify which profile or Copilot account owns the listener. Chat setup is unchanged.
 
 ## Requirements
 
@@ -59,8 +61,8 @@ model:
   Linux (x64 and arm64); the launcher also still recognizes older `@github/copilot-sdk` builds.
 - **Start on demand.** When you use the provider, the plugin starts the bridge on `127.0.0.1:8788`
   and points Hermes at it. One bridge serves every Hermes process on that port and exits by
-  itself after `COPILOT_BRIDGE_IDLE_MINUTES` without requests. The bridge requires the plugin's
-  key, so a different server on the port is reported instead of used.
+  itself after `COPILOT_BRIDGE_IDLE_MINUTES` without requests. Chat checks whether the listener
+  accepts the configured bearer; this check does not establish process, profile or account ownership.
 - **Hermes owns context compaction.** Bridge v1.5.0 and later turn off Copilot's own session compaction, so
   Hermes alone decides when and how to compact (its `compression` settings). If a prompt no
   longer fits (for example Fusion routed a turn to a model with a smaller window), the bridge
