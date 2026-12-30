@@ -6,6 +6,20 @@ Hermes use your GitHub Copilot subscription. It runs the
 the plugin downloads a pinned bridge release, installs it and starts it in the background, so there
 is nothing to clone, build or run by hand.
 
+## Why use this plugin?
+
+- **Broad model choice:** Use the models available through your signed-in Copilot account, including
+  Auto and any enabled Fusion tiers.
+- **Flexible routing or predictable behavior:** Auto and Fusion route requests across models; choose
+  a concrete model when you want a predictable model and context window for the conversation.
+- **Optional image generation:** Add the native image companion separately; it must be enabled and
+  selected on its own and requires an eligible Copilot account.
+- **Managed bridge setup:** The plugin installs a pinned, integrity-checked bridge release and
+  manages its startup, with no manual bridge clone or build.
+
+These features are not exclusive to this plugin. Model and image-generation availability depends on
+your Copilot account and the enabled configuration.
+
 **Getting started?** Begin with [GitHubCopilot-To-Hermes-Bridge](https://github.com/harrybin/GitHubCopilot-To-Hermes-Bridge).
 You do not need to manage this `hermes-plugin-github-copilot` repository; the plugin automatically
 downloads, installs and runs the bridge as described below.
