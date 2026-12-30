@@ -1,6 +1,6 @@
 ---
 name: copilot-image-generation
-description: Route Copilot image requests through Hermes' native tool.
+description: Route Copilot image requests and requests using the configured copilot-bridge-image provider through Hermes' native tool.
 version: 0.1.0
 author: Harald Binkle (harrybin), Hermes Agent
 license: MIT
@@ -19,7 +19,8 @@ Use Hermes' native image tool with the GitHub Copilot bridge companion. This ski
 
 - Use for text-to-image requests that explicitly ask for GitHub Copilot. If another image backend is selected, report the mismatch and ask before switching.
 - For a request without a named provider, use this skill only when the active profile's `image_gen.provider` is `copilot-bridge-image`. The Copilot chat provider alone is not a trigger.
-- Do not use when the user explicitly requests another image provider, even if Copilot is configured. Do not use for image editing, reference-image generation, upscaling, or editable designs.
+- If the user explicitly requests another image provider while `copilot-bridge-image` is selected, report the mismatch and stop: do not call `image_generate` until the requested backend is selected, or the user explicitly chooses Copilot and consents to its endpoint as described below. Once another backend is selected, follow its workflow instead of this skill.
+- Do not use for image editing, reference-image generation, upscaling, or editable designs.
 
 ## Procedure
 
