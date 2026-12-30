@@ -6,6 +6,10 @@ Hermes use your GitHub Copilot subscription. It runs the
 the plugin downloads a pinned bridge release, installs it and starts it in the background, so there
 is nothing to clone, build or run by hand.
 
+**Getting started?** Begin with [GitHubCopilot-To-Hermes-Bridge](https://github.com/harrybin/GitHubCopilot-To-Hermes-Bridge).
+You do not need to manage this `hermes-plugin-github-copilot` repository; the plugin automatically
+downloads, installs and runs the bridge as described below.
+
 For text-to-image with an eligible Copilot account, see the optional [native image companion](#copilot-image-generation)
 and the [Copilot image-generation skill](skills/copilot-image-generation/SKILL.md).
 
